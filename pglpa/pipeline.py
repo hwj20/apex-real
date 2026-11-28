@@ -2,10 +2,10 @@
 
 step(belief) runs one perception tick's worth of decision:
   graph -> trigger? -> Stage I (do nothing: p_null, tau; candidates) -> reflex if the margin cannot wait for the
-  language model, else LLM arbitration -> (Stage II: not yet, the Stage I candidate is used) -> Decision + Action.
+  language model, else LLM arbitration -> Stage II (pglpa_full) -> Decision + Action.
 Every stage is timed (timing.StageTimer) and its output is returned for the trial log.
 
-Methods: 'pglpa_full' (Stage II pending: same as stage1_only for now), 'pglpa_stage1', 'llm_graph' (no rollout
+Methods: 'pglpa_full' (Stage II: CEM refinement under the language model's predicates), 'pglpa_stage1', 'llm_graph' (no rollout
 descriptors in the prompt), 'reactive_ttc'. 'vlm_direct' needs the image and lives in baselines (not yet).
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import graph, llm, skills, stage1
+from . import graph, llm, skills, stage1, stage2
 from .timing import StageTimer
 from .types import Action, Decision, SceneBelief
 
@@ -30,6 +30,7 @@ class StepResult:
     screen: stage1.Screen | None = None
     llm_record: dict | None = None
     timing: list = field(default_factory=list)
+    stage2_record: dict | None = None
 
 
 class PGLPA:
@@ -68,7 +69,13 @@ class PGLPA:
                 d, rec = llm.arbitrate(belief, sub, scr)
         self.calls["llm"] += 1
         action = scr.candidates[d.candidate_idx][0] if d.intervene else None
-        return StepResult(d, action, sub, scr, rec, T.records)
+        rec2 = None
+        if action is not None and self.method == "pglpa_full":
+            with T("stage2"):
+                action, rec2 = stage2.synthesize(action, d.constraints, belief, sub, self.weights, self.robot, scr.tau,
+                                                 n=self.n, t_start=T.records[0]["t0"])
+            self.calls["sim"] += len(rec2["iterations"]) * stage2.POP
+        return StepResult(d, action, sub, scr, rec, T.records, rec2)
 
 
 def reactive_ttc(belief: SceneBelief, robot: skills.RobotPose, ttc_threshold: float = 1.5) -> StepResult:

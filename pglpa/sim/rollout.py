@@ -58,6 +58,7 @@ class Rollouts:
     times: np.ndarray
     events: list[list[Event]]
     tracks: dict[str, np.ndarray] = field(default_factory=dict)
+    quats: dict[str, np.ndarray] = field(default_factory=dict)      # (N, T, 4) orientations (w, x, y, z)
 
 
 # Objects' geoms have priority 1: MuJoCo mixes two geoms' friction by max, so against the table's 0.5 a sampled
@@ -72,7 +73,11 @@ def _geom_xml(o: ObjectBelief, name: str) -> str:
     return f'<geom name="{name}" type="cylinder" size="{g.size[0]} {g.size[1]}" condim="6" priority="1" {rgba}/>'
 
 
+PARK = (0.0, 0.0, 50.0)     # where a variant's unused robot bodies wait, far from everything
+
+
 def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = ()) -> str:
+    """robot: every distinct robot body any variant uses (by name); they start parked."""
     s = belief.supports[0]
     lo, hi = s.polygon.min(0), s.polygon.max(0)
     c, h = (lo + hi) / 2, (hi - lo) / 2
@@ -91,11 +96,11 @@ def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
             parts.append(f'<body name="{o.id}" pos="{p[0]} {p[1]} {p[2]}" quat="{q[0]} {q[1]} {q[2]} {q[3]}">'
                          f'{_geom_xml(o, "g_" + o.id)}</body>')
     for r in robot:
-        p0 = r.path(0.0)
-        parts.append(f'<body name="{r.name}" mocap="true" pos="{p0[0]} {p0[1]} {p0[2]}" quat="{" ".join(map(str, r.quat))}">'
+        parts.append(f'<body name="{r.name}" mocap="true" pos="{PARK[0]} {PARK[1]} {PARK[2]}">'
                      f'<geom name="g_{r.name}" type="box" size="{r.half[0]} {r.half[1]} {r.half[2]}" priority="2" condim="3" '
                      f'friction="0.4 0 0" rgba="0.2 0.4 0.9 1"/></body>')   # the arm's contacts: plain sliding friction (a
-        # ball's rolling-friction contact against the arm turned its spin into a 2 m/s rebound, 11/27)
+        # ball's rolling-friction contact against the arm turned its spin into a 2 m/s rebound, 11/27); priority 2:
+        # the arm's own contact parameters win over the object's
     parts.append("</worldbody></mujoco>")
     return "".join(parts)
 
@@ -117,10 +122,22 @@ def _sample_rot(R: np.ndarray, sig: np.ndarray, rng) -> np.ndarray:
 
 
 def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3.0, robot: list[RobotBody] = (),
-        seed: int = 0, nominal: bool = False) -> Rollouts:
-    """N sampled rollouts for `horizon` s. nominal=True: every sample at the belief's mean (a check / a test)."""
+        seed: int = 0, nominal: bool = False, variants: list[list[RobotBody]] | None = None):
+    """N sampled rollouts for `horizon` s. nominal=True: every sample at the belief's mean (a check / a test).
+    variants: several robot motions (each a list of RobotBody, [] = do nothing), every one rolled out on the same N
+    belief samples, all in one batched call -> a list of Rollouts, one per variant. Without it: robot is the one
+    variant and one Rollouts comes back."""
+    single = variants is None
+    variants = [list(robot)] if single else [list(v) for v in variants]
     rng = np.random.default_rng(seed)
-    base = mujoco.MjModel.from_xml_string(build_xml(belief, dynamic, robot))
+    allbodies = {}
+    for v in variants:
+        for r in v:
+            if r.name in allbodies and tuple(allbodies[r.name].half) != tuple(r.half):
+                raise ValueError(f"robot body {r.name} has two sizes across variants")
+            allbodies.setdefault(r.name, r)
+    mocap = list(allbodies)
+    base = mujoco.MjModel.from_xml_string(build_xml(belief, dynamic, list(allbodies.values())))
     nstep = int(round(horizon / DT))
     bodies = {o.id: o for o in belief.objects if o.id in dynamic}
     bid = {k: mujoco.mj_name2id(base, mujoco.mjtObj.mjOBJ_BODY, k) for k in bodies}
@@ -165,27 +182,45 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
         mujoco.mj_getState(m, d, st, spec)
         models.append(m)
         states.append(st)
-    ctrl = None
-    cspec = mujoco.mjtState.mjSTATE_CTRL
-    if robot:
-        cspec = mujoco.mjtState.mjSTATE_MOCAP_POS
-        T = np.arange(1, nstep + 1) * DT
-        mp = np.concatenate([np.array([r.path(t) for t in T]) for r in robot], axis=1)     # (nstep, 3 * nmocap)
-        ctrl = np.repeat(mp[None], n, axis=0)
-    datas = [mujoco.MjData(base) for _ in range(min(N_THREADS, n))]
-    state, _ = mjrollout.rollout(models, datas, np.array(states), ctrl, control_spec=cspec, nstep=nstep)
     times = np.arange(1, nstep + 1) * DT
-    tracks = {}
-    for k in bodies:
-        jadr = base.jnt_qposadr[base.body_jntadr[bid[k]]]
-        tracks[k] = state[:, :, 1 + jadr:1 + jadr + 3]    # state = [time, qpos, ...]
-    robot_tracks = {}
-    if robot:
-        T = np.arange(1, nstep + 1) * DT
-        for r in robot:
-            robot_tracks[r.name] = np.array([r.path(t) for t in T])
-    events = [_events(belief, bodies, tracks, robot, robot_tracks, i, times) for i in range(n)]
-    return Rollouts(times=times, events=events, tracks=tracks)
+    # every variant on every sample: models and initial states repeat per variant; the robot's motion is the control
+    ctrl, cspec = None, mujoco.mjtState.mjSTATE_CTRL
+    robot_tracks = []
+    if mocap:
+        cspec = mujoco.mjtState.mjSTATE_MOCAP_POS | mujoco.mjtState.mjSTATE_MOCAP_QUAT
+        per = []
+        for v in variants:
+            mine = {r.name: r for r in v}
+            P = np.empty((nstep, 3 * len(mocap))); Q = np.empty((nstep, 4 * len(mocap)))
+            rt = {}
+            for j, name in enumerate(mocap):
+                if name in mine:
+                    path = np.array([mine[name].path(t) for t in times])
+                    P[:, 3 * j:3 * j + 3] = path
+                    Q[:, 4 * j:4 * j + 4] = mine[name].quat
+                    rt[name] = path
+                else:
+                    P[:, 3 * j:3 * j + 3] = PARK
+                    Q[:, 4 * j:4 * j + 4] = (1.0, 0.0, 0.0, 0.0)
+            per.append(np.concatenate([P, Q], axis=1))
+            robot_tracks.append(rt)
+        ctrl = np.concatenate([np.repeat(c[None], n, axis=0) for c in per], axis=0)
+    else:
+        robot_tracks = [{} for _ in variants]
+    V = len(variants)
+    datas = [mujoco.MjData(base) for _ in range(min(N_THREADS, n * V))]
+    state, _ = mjrollout.rollout(models * V, datas, np.array(states * V), ctrl, control_spec=cspec, nstep=nstep)
+    out = []
+    for k, v in enumerate(variants):
+        S = state[k * n:(k + 1) * n]
+        tracks, quats = {}, {}
+        for b in bodies:
+            jadr = base.jnt_qposadr[base.body_jntadr[bid[b]]]
+            tracks[b] = S[:, :, 1 + jadr:1 + jadr + 3]    # state = [time, qpos, ...]
+            quats[b] = S[:, :, 1 + jadr + 3:1 + jadr + 7]
+        events = [_events(belief, bodies, tracks, v, robot_tracks[k], i, times) for i in range(n)]
+        out.append(Rollouts(times=times, events=events, tracks=tracks, quats=quats))
+    return out[0] if single else out
 
 
 def _events(belief, bodies, tracks, robot, robot_tracks, i, times) -> list[Event]:

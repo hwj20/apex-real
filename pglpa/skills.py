@@ -75,7 +75,7 @@ def block_body(robot: RobotPose, action: Action) -> RobotBody:
     """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there."""
     c, yaw, _ = barrier_pose(robot, action.arm, action.params["point"])
     t1 = T_PLAN + action.t_exec
-    return RobotBody(f"paddle_{action.arm}", BARRIER_HALF, _linear(robot.rest_W[action.arm], c, T_PLAN, t1), yaw=yaw)
+    return RobotBody(f"barrier_{action.arm}", BARRIER_HALF, _linear(robot.rest_W[action.arm], c, T_PLAN, t1), yaw=yaw)
 
 
 def push_body(robot: RobotPose, action: Action) -> RobotBody:

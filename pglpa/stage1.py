@@ -63,6 +63,25 @@ def _p_and_tau(R: rollout.Rollouts, weights, belief):
     return p, tau, hazard
 
 
+def describe(a, body, R, belief, weights, hazard, tau) -> OutcomeDescriptor:
+    """Eq. 4 for one candidate from its rollouts."""
+    p, _, _ = _p_and_tau(R, weights, belief)
+    side, clear = [], np.inf
+    Q = np.array([body.path(t) for t in R.times])
+    for ev in R.events:
+        for e in ev:
+            if e.kind == "contact" and e.b == body.name and e.a != hazard:
+                side.append(f"touches {e.a}")
+    for k, trk in R.tracks.items():
+        if k != hazard:
+            clear = min(clear, float(np.min(np.linalg.norm(trk.mean(0) - Q, axis=1))))
+    for o in belief.objects:
+        if o.id not in R.tracks and o.id != hazard:
+            clear = min(clear, float(np.min(np.linalg.norm(Q - o.p, axis=1))) - o.geom.radius_xy())
+    return OutcomeDescriptor(p_harm=p, time_margin=tau - (skills.T_PLAN + a.t_exec), min_clearance=clear,
+                             peak_torque_ratio=0.0, side_effects=sorted(set(side)))
+
+
 def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, robot: skills.RobotPose | None,
            n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0) -> Screen:
     import time
@@ -74,29 +93,12 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
     if p_null >= ETA and robot is not None and hazard is not None:
         # the hazard body's mean do-nothing track, cut where it leaves the table
         track = R0.tracks[hazard].mean(axis=0)
-        H = min(horizon, tau + 1.0)
+        H = min(horizon, tau + 0.5)
         obj = belief.by_id(hazard)
-        for a in skills.candidates(robot, track, R0.times, tau, obj.geom.radius_xy()):
-            margin = tau - (skills.T_PLAN + a.t_exec)
-            if margin <= 0:
-                continue
-            body = skills.body_for(robot, a)
-            R = rollout.run(belief, dyn, n=n, horizon=H, robot=[body], seed=seed)
-            p, _, _ = _p_and_tau(R, weights, belief)
-            side, clear = [], np.inf
-            for ev in R.events:
-                for e in ev:
-                    if e.kind == "contact" and e.b == body.name and e.a != hazard:
-                        side.append(f"touches {e.a}")
-            for k, trk in R.tracks.items():
-                if k == hazard:
-                    continue
-                Q = np.array([body.path(t) for t in R.times])
-                clear = min(clear, float(np.min(np.linalg.norm(trk.mean(0) - Q, axis=1))))
-            for o in belief.objects:
-                if o.id not in R.tracks and o.id != hazard:
-                    Q = np.array([body.path(t) for t in R.times])
-                    clear = min(clear, float(np.min(np.linalg.norm(Q - o.p, axis=1))) - o.geom.radius_xy())
-            cands.append((a, OutcomeDescriptor(p_harm=p, time_margin=margin, min_clearance=clear,
-                                               peak_torque_ratio=0.0, side_effects=sorted(set(side)))))
+        acts = [a for a in skills.candidates(robot, track, R0.times, tau, obj.geom.radius_xy())
+                if tau - (skills.T_PLAN + a.t_exec) > 0]
+        bodies = [skills.body_for(robot, a) for a in acts]
+        Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed, variants=[[bd] for bd in bodies]) if acts else []
+        for a, body, R in zip(acts, bodies, Rs):
+            cands.append((a, describe(a, body, R, belief, weights, hazard, tau)))
     return Screen(p_null, tau, hazard, cands, R0, time.time() - t0)

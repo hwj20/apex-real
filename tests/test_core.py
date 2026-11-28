@@ -101,3 +101,22 @@ def test_apriltag_table_frame_and_object_pose():
         assert np.linalg.norm(per.corner_W[i][:2] - [x, y]) < 0.01
     o = b.objects[0]
     assert np.linalg.norm(o.p - np.array([0.45, 0.3, 0.03])) < 0.01   # plan M0: static tag pose error < 1 cm
+
+
+def test_stage2_repairs_a_barrier_off_the_path():
+    """CEM from a BLOCK seed moved 4 cm off the ball's path finds a feasible barrier (harm <= DELTA) under a
+    keep_on_support predicate."""
+    from pglpa import stage2
+    from pglpa.types import Predicate
+    b = SceneBelief(0, [ball(v=(0.35, 0, 0), p=(0.3, 0.12))], [TABLE])        # tau ~2.5 s: room to search
+    W = graph.Weights(ask=lambda a, c: 1.0)
+    r = robot_beside_the_path()
+    sub = graph.risk_graph(b, W)
+    s = stage1.screen(b, sub, W, r)
+    a0 = min((a for a, o in s.candidates if a.skill == "BLOCK"), key=lambda a: a.params["frac"])
+    p = list(a0.params["point"]); p[1] -= 0.04          # 8 cm: outside a local search's reach in 5 iterations
+    seed = stage2.action_of(a0, np.array(p[:2]), r)
+    act, rec = stage2.synthesize(seed, [Predicate("keep_on_support", {"object": "egg"})], b, sub, W, r, s.tau,
+                                 max_s=2.0)
+    print(rec["iterations"], rec["seed"], rec["theta"])
+    assert rec["found"] and rec["best"]["p_harm"] <= stage2.DELTA
