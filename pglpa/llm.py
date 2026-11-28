@@ -31,7 +31,7 @@ def _api_key() -> str:
     if _key is None:
         _key = os.environ.get("PGLPA_LLM_KEY") or subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "wanjinghuang@styx.cs.ucsb.edu", "cat ~/.config/vlm_serve/api_key"],
-            capture_output=True, text=True, timeout=20).stdout.strip()
+            capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL).stdout.strip()
     return _key
 
 

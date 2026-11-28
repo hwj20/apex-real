@@ -33,7 +33,8 @@ def clock_offset(k: int = 7) -> dict:
     best = None
     for _ in range(k):
         t0 = time.time()
-        out = subprocess.run(["ssh", *d415.SSH, d415.PI, "date +%s.%N"], capture_output=True, text=True, timeout=10)
+        out = subprocess.run(["ssh", *d415.SSH, d415.PI, "date +%s.%N"], capture_output=True, text=True, timeout=10,
+                             stdin=subprocess.DEVNULL)
         t1 = time.time()
         if out.returncode == 0 and (best is None or t1 - t0 < best[0]):
             best = (t1 - t0, float(out.stdout) - (t0 + t1) / 2)

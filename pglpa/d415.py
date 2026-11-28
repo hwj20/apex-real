@@ -67,5 +67,5 @@ def fetch(name: str, dest) -> Path:
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     subprocess.run(["rsync", "-a", "--partial", "-e", "ssh " + " ".join(SSH), f"{PI}:pglpa_rec/{name}/", str(dest) + "/"],
-                   check=True)
+                   check=True, stdin=subprocess.DEVNULL)
     return dest

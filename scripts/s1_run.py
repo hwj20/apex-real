@@ -1,0 +1,122 @@
+"""M3 / S1 (plan §6 E2, §8): one live trial. The head camera's frames go through AprilTag perception, the PGLPA
+pipeline decides, and with --arm the executor moves the arm with a re-check every perception tick. Everything is
+logged per plan §7 into ~/pglpa_trials/trial_<id>/.
+
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1 \\
+        [--method pglpa_stage1] [--seconds 10] [--arm]
+
+Without --arm (the default) nothing moves: the decision and the action are logged and printed (a dry run). --arm
+only with someone watching. At the end it asks the operator for the outcome (outcome.json).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / "xlr"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pglpa import exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
+from pglpa.perception.apriltag import AprilTagPerception             # noqa: E402
+from pglpa.sim import rollout                                        # noqa: E402
+from pglpa.timing import now                                         # noqa: E402
+from pglpa.trial_log import Trial                                    # noqa: E402
+from pglpa.types import to_jsonable                                  # noqa: E402
+
+FAILURES = ("perception_lost", "prediction_wrong", "decision_wrong", "timeout", "execution_error", "new_harm")
+
+
+def screen_record(scr) -> dict:
+    return {"p_null": scr.p_null, "tau": scr.tau, "hazard": scr.hazard, "seconds": scr.seconds,
+            "candidates": [{"action": to_jsonable(a), "outcome": to_jsonable(o)} for a, o in scr.candidates]}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--object", required=True)
+    ap.add_argument("--speed", choices=("short", "mid", "long"), required=True)
+    ap.add_argument("--rep", type=int, required=True)
+    ap.add_argument("--method", default="pglpa_stage1",
+                    choices=("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc"))
+    ap.add_argument("--seconds", type=float, default=10.0)
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--arm", action="store_true", help="move the arm (only with someone watching)")
+    a = ap.parse_args()
+    from xlerobot_api import client
+    r = client.XLeRobot()
+    per = AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
+    trial = Trial(None, scenario="S1", object=a.object, speed=a.speed, rep=a.rep, method=a.method, backend="apriltag",
+                  arm=a.arm, setup=scene_config.describe())
+    state0 = r.state()
+    pipe, robot, ex, acted, latest = None, None, None, None, {"b": None, "seen": None}
+    timing = []
+
+    def still_harmful():
+        """On a new belief since the last call: does the do-nothing future still harm? None = no new tick yet."""
+        b = latest["b"]
+        if b is None or b is latest["seen"]:
+            return None
+        latest["seen"] = b
+        sub = graph.risk_graph(b, pipe.weights)
+        dyn = [x for x in sub.bodies if any(o.id == x for o in b.objects)]
+        if not dyn:
+            return False
+        R = rollout.run(b, dyn, n=8, horizon=graph.HORIZON)
+        p, _, _ = stage1._p_and_tau(R, pipe.weights, b)
+        trial.append("exec.jsonl", {"t": now(), "recheck_p_null": p})
+        return p >= stage1.ETA
+
+    print("GO: launch the object", flush=True)
+    t_end = now() + a.seconds
+    while now() < t_end:
+        t_req = now()
+        f = r.rgbdt(a.width)
+        timing.append({"stage": "frame", "t0": t_req, "t1": now(), "dt": now() - t_req, "age": now() - f["t"]})
+        trial.frame(f)
+        t0 = now()
+        b = per.update(f)
+        timing.append({"stage": "perception", "t0": t0, "t1": now(), "dt": now() - t0})
+        if per.T_WC is None:
+            continue
+        if robot is None:
+            robot = X.robot_pose(per.T_WC, tuple(f["head"]), state0)
+            pipe = pipeline.PGLPA(robot, method=a.method)
+            trial.meta["T_W_body"] = robot.T_W_body.tolist(); trial.write("meta.json", trial.meta)
+        trial.append("beliefs.jsonl", b)
+        latest["b"] = b
+        if acted is not None:
+            continue
+        res = pipeline.reactive_ttc(b, robot) if a.method == "reactive_ttc" else pipe.step(b)
+        timing.extend(res.timing)
+        trial.append("graph.jsonl", {"stamp": b.stamp, "r_t": res.sub.r_t if res.sub else None,
+                                     "edges": to_jsonable(res.sub.edges if res.sub else []),
+                                     "decision": to_jsonable(res.decision)})
+        if res.screen is not None:
+            trial.append("stage1.jsonl", {"stamp": b.stamp, **screen_record(res.screen)})
+        if res.llm_record is not None:
+            trial.write("llm.json", {**res.llm_record, "decision": to_jsonable(res.decision)})
+        if res.action is not None:
+            acted = {"stamp": b.stamp, "t": now(), "action": to_jsonable(res.action),
+                     "decision": to_jsonable(res.decision), "frame_age": now() - b.stamp}
+            trial.write("decision.json", acted)
+            print("ACT", res.decision.path, res.action.skill, res.action.arm, res.decision.reason, flush=True)
+            if a.arm:
+                ex = X.Executor(r, log=lambda rec: trial.append("exec.jsonl", rec))
+                ex.start(res.action, robot, still_harmful)
+        elif res.decision.path != "dismiss_graph":
+            print(res.decision.path, res.decision.reason, flush=True)
+    if ex is not None:
+        ex.thread.join(10)
+        trial.write("exec_result.json", ex.result)
+    trial.write("timing.json", timing)
+    print(trial.dir, "acted" if acted else "no action", ex.result if ex else "")
+    ok = input("outcome - success? [y/n] ").strip().lower().startswith("y")
+    why = "" if ok else input(f"failure type {FAILURES}: ").strip()
+    trial.write("outcome.json", {"success": ok, "failure": why or None, "labelled_by": "operator", "t": time.time()})
+    trial.close()
+
+
+if __name__ == "__main__":
+    main()

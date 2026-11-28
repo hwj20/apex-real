@@ -37,10 +37,19 @@ def test_rollout_predicts_the_fall_near_the_analytic_time():
     assert falls and falls[0].t == pytest.approx(1.8, abs=0.1)
 
 
+def robot_beside_the_path():
+    """The robot at the table's side edge facing across it (body x = W +y): its arm, lowered along shoulder ->
+    target, crosses the ball's path. Head-on (robot_at_far_end) the arm lies at ~45 deg to the path and deflects the
+    ball off the table instead (p_harm ~0.5, 11/27): the arm cannot be laid across a path coming straight at it."""
+    Tb = np.eye(4); Tb[:3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]; Tb[:3, 3] = [1.0, -0.2, -0.75]
+    return skills.RobotPose.from_mount(Tb, {"left": (0.071, 0.221, 0.752), "right": (0.071, -0.221, 0.752)},
+                                       {"left": np.array([0.22, 0.2, 0.85]), "right": np.array([0.22, -0.2, 0.85])})
+
+
 def test_a_barrier_at_the_edge_keeps_the_ball_on_the_table():
-    b = SceneBelief(0, [ball()], [TABLE])
+    b = SceneBelief(0, [ball(p=(0.3, 0.12))], [TABLE])
     W = graph.Weights(ask=lambda a, c: 1.0)
-    s = stage1.screen(b, graph.risk_graph(b, W), W, robot_at_far_end())
+    s = stage1.screen(b, graph.risk_graph(b, W), W, robot_beside_the_path())
     assert s.p_null > 0.9 and s.candidates
     assert min(o.p_harm for _, o in s.candidates) < 0.2
 

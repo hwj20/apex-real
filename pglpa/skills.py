@@ -17,7 +17,11 @@ from .sim.rollout import RobotBody
 from .types import Action
 
 PADDLE_HALF = (0.035, 0.035, 0.04)    # m: the closed gripper, roughly (PUSH)
-BARRIER_HALF = (0.02, 0.10, 0.04)     # m: the forearm laid across the path (BLOCK): thin along it, 20 cm across
+# BLOCK's barrier is the arm's distal part (forearm + hand, ~20 cm) lowered to the table along the line from its
+# shoulder to the target: an SO-101 arm cannot lay its forearm in any other direction there (11/27: it was a box
+# turned across the motion, which the real arm cannot form). Long axis = local x, along shoulder -> target.
+BARRIER_HALF = (0.10, 0.025, 0.03)
+BARRIER_TIP = 0.03                     # m: the hand's tip this far past the target point
 REACH = 0.36                           # m: shoulder to finger tips, horizontally (UPPER+FORE+HAND 0.356 + the jaw)
 ARM_SPEED = 0.25                       # m/s: PLACEHOLDER until M1 measures the arm (servo speed, smoothing)
 ARM_START = 0.35                       # s: PLACEHOLDER, command to first motion (bus + server + ramp)
@@ -58,13 +62,20 @@ def _linear(a, b, t0, t1):
     return path
 
 
+def barrier_pose(robot: RobotPose, arm: str, p) -> tuple[np.ndarray, float, np.ndarray]:
+    """(centre, yaw, u) of the BLOCK barrier for target point p: u = the unit shoulder -> p direction in the table
+    plane; the barrier lies along u with its tip BARRIER_TIP past p."""
+    p = np.asarray(p, float)
+    d = p[:2] - robot.shoulders_W[arm][:2]
+    u = np.r_[d / (np.linalg.norm(d) + 1e-9), 0.0]
+    return p + u * (BARRIER_TIP - BARRIER_HALF[0]), float(np.arctan2(u[1], u[0])), u
+
+
 def block_body(robot: RobotPose, action: Action) -> RobotBody:
-    """BLOCK: the forearm goes from its rest point straight to the barrier point and stays there, laid across the
-    path (its long side perpendicular to the body's motion, action.params['yaw'] = the motion's heading)."""
-    p = np.asarray(action.params["point"], float)
+    """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there."""
+    c, yaw, _ = barrier_pose(robot, action.arm, action.params["point"])
     t1 = T_PLAN + action.t_exec
-    return RobotBody(f"paddle_{action.arm}", BARRIER_HALF, _linear(robot.rest_W[action.arm], p, T_PLAN, t1),
-                     yaw=float(action.params.get("yaw", 0.0)))
+    return RobotBody(f"paddle_{action.arm}", BARRIER_HALF, _linear(robot.rest_W[action.arm], c, T_PLAN, t1), yaw=yaw)
 
 
 def push_body(robot: RobotPose, action: Action) -> RobotBody:
@@ -79,6 +90,39 @@ def push_body(robot: RobotPose, action: Action) -> RobotBody:
     def path(t):
         return approach(t) if t <= t_reach else push(t)
     return RobotBody(f"paddle_{action.arm}", PADDLE_HALF, path)
+
+
+def goals(action: Action, robot: RobotPose) -> list[dict]:
+    """The arm pose goals (BODY frame) of an action: [{'x','y','z','pitch','at'}], 'at' = s after the first goal.
+    BLOCK: the finger tips BARRIER_TIP past the target point, hand level (pitch 0) and pointing along shoulder ->
+    target, so the forearm and hand lie low across the path (barrier_pose). PUSH: the tips behind the contact
+    point, then PUSH_SPEED * PUSH_TIME along the push direction."""
+    inv = np.linalg.inv(robot.T_W_body)
+    body = lambda p: (inv @ np.r_[p, 1.0])[:3]            # noqa: E731
+    if action.skill == "BLOCK":
+        c, yaw, u = barrier_pose(robot, action.arm, action.params["point"])
+        tip = c + u * BARRIER_HALF[0]
+        return [{**dict(zip("xyz", body(tip))), "pitch": 0.0, "at": 0.0}]
+    if action.skill == "PUSH":
+        c = np.asarray(action.params["contact"], float)
+        u = np.asarray(action.params["direction"], float); u = u / np.linalg.norm(u)
+        behind = c - u * (PADDLE_HALF[0] + action.params.get("radius", 0.03) + 0.02)
+        end = behind + u * PUSH_SPEED * PUSH_TIME
+        return [{**dict(zip("xyz", body(behind))), "pitch": 0.0, "at": 0.0},
+                {**dict(zip("xyz", body(end))), "pitch": 0.0, "at": action.t_exec}]
+    raise ValueError(f"no execution for {action.skill}")
+
+
+def feasible(robot: RobotPose, action: Action) -> bool:
+    """Every goal of the action has an IK solution inside the joint limits (the Pi's own kinematics, xlerobot_api.kin)
+    - the real reach, not a radius (11/27: r = 0.355 m passed the 0.36 m radius but has no level-hand solution)."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path.home() / "xlr"))
+    from xlerobot_api import kin
+    K = kin.ArmKinematics(action.arm)
+    return all(K.arm_ik(*kin.body_to_arm(action.arm, (g["x"], g["y"], g["z"])), g["pitch"]) is not None
+               for g in goals(action, robot))
 
 
 def body_for(robot: RobotPose, action: Action) -> RobotBody:
@@ -107,11 +151,13 @@ def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, ta
         for frac, p in pts:
             k = min(int(np.searchsorted(times, frac * tau)), len(times) - 2)
             v = hazard_track[k + 1] - hazard_track[max(0, k - 5)]
-            yaw = float(np.arctan2(v[1], v[0]))                # the barrier's thin axis along the motion
+            yaw = float(np.arctan2(v[1], v[0]))                # the motion's heading (for the record)
             p[2] = max(p[2], BARRIER_HALF[2])
             if reachable(robot, arm, p):
                 out.append(Action("BLOCK", {"point": p.tolist(), "frac": frac, "yaw": yaw}, t_move(robot, arm, p),
                                   arm))
+                if not feasible(robot, out[-1]):
+                    out.pop()
         for frac in (0.3, 0.5):
             k = int(np.searchsorted(times, frac * tau))
             if k + 1 >= len(times):
@@ -123,4 +169,6 @@ def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, ta
                 if reachable(robot, arm, c):
                     out.append(Action("PUSH", {"contact": c.tolist(), "direction": [d[0], d[1], 0.0], "side": name,
                                                "frac": frac, "radius": radius}, t_move(robot, arm, c), arm))
+                    if not feasible(robot, out[-1]):
+                        out.pop()
     return out
