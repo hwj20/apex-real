@@ -22,13 +22,6 @@ def backend(name: str):
     raise SystemExit(f"backend {name!r} is not written yet (plan §4: depth_cluster, gaussian)")
 
 
-def obj_id(label: str) -> str:
-    ids = [i for i, s in scene_config.OBJECTS.items() if s.label == label]
-    if len(ids) != 1:
-        raise SystemExit(f"object {label!r}: {len(ids)} tags in scene_config.OBJECTS")
-    return f"tag{ids[0]}"
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="apriltag")
@@ -40,7 +33,7 @@ def main():
         out = d / f"replay_{a.backend}"
         out.mkdir(exist_ok=True)
         with open(out / "beliefs.jsonl", "w") as fh:
-            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), obj_id(meta["object"]),
+            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), scene_config.id_of(meta["object"]),
                             log=lambda b: fh.write(json.dumps(to_jsonable(b)) + "\n"))
         e1.save(out / "predictions.json", res)
         print(d.name, f"seen {res['seen']}/{res['frames']}", "entry", res["entry_t"],

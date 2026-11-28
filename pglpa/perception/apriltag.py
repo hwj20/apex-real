@@ -37,6 +37,20 @@ class ObjectSpec:
 
 
 @dataclass
+class ColorSpec:
+    """An object without a tag (a ball: plan §4 '球体没法贴 tag'), found as the largest blob of its colour; its centre
+    is the blob centroid's ray cast onto the plane z = its proxy's bottom (a sphere's centre height)."""
+    label: str
+    geom: CollisionProxy
+    hsv_lo: tuple                               # OpenCV HSV (H 0-180)
+    hsv_hi: tuple
+    min_area: int = 30                          # px
+    mass_range: tuple = (0.05, 0.2)
+    friction_range: tuple = (0.3, 0.8)
+    protected: bool = False
+
+
+@dataclass
 class TableSpec:
     tag_size: float = 0.08                       # m
     edge_offset: float = 0.06                    # m from a corner tag's centre out to each table edge
@@ -189,6 +203,22 @@ class AprilTagPerception:
         T_CW = np.eye(4); T_CW[:3, :3] = cv2.Rodrigues(rvec)[0]; T_CW[:3, 3] = tvec.ravel()
         return np.linalg.inv(T_CW)
 
+    @staticmethod
+    def _blob(hsv: np.ndarray, spec: ColorSpec):
+        m = cv2.inRange(hsv, np.array(spec.hsv_lo, np.uint8), np.array(spec.hsv_hi, np.uint8))
+        n, lab, st, cen = cv2.connectedComponentsWithStats(m, connectivity=8)
+        if n <= 1:
+            return None
+        k = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+        return cen[k] if st[k, cv2.CC_STAT_AREA] >= spec.min_area else None
+
+    def _cast(self, uv, h: float, K: np.ndarray) -> np.ndarray:
+        """The pixel's ray from the camera, met with the plane z = h in W."""
+        u = cv2.undistortPoints(np.array([[uv]], np.float64), K, self.dist).reshape(2)
+        d = self.T_WC[:3, :3] @ np.r_[u, 1.0]
+        o = self.T_WC[:3, 3]
+        return o + d * (h - o[2]) / d[2]
+
     def _on_plane(self, px: np.ndarray, spec: ObjectSpec, K: np.ndarray) -> np.ndarray:
         """T_WT of a tag lying flat on top of an upright object: its corner rays meet the plane z = h in W, h = the
         object's centre height (its proxy's bottom) + the tag's offset above the centre."""
@@ -223,6 +253,17 @@ class AprilTagPerception:
                 T_WO = T_WT @ T_TO
                 self.raw[i] = T_WO
                 self.filters.setdefault(i, CVFilter()).update(T_WO[:3, 3], T_WO[:3, :3], t)
+            hsv = None
+            for name, spec in self.objects.items():
+                if not isinstance(spec, ColorSpec):
+                    continue
+                hsv = cv2.cvtColor(frame["bgr"], cv2.COLOR_BGR2HSV) if hsv is None else hsv
+                c = self._blob(hsv, spec)
+                if c is None:
+                    continue
+                T_WO = np.eye(4); T_WO[:3, 3] = self._cast(c, spec.geom.bottom(), K)
+                self.raw[name] = T_WO
+                self.filters.setdefault(name, CVFilter()).update(T_WO[:3, 3], T_WO[:3, :3], t)
         self.last_t = t
         return self.belief(t)
 
@@ -238,7 +279,7 @@ class AprilTagPerception:
             cov[:3, :3], cov[6:9, 6:9], cov[:3, 6:9], cov[6:9, :3] = P[:3, :3], P[3:, 3:], P[:3, 3:], P[3:, :3]
             cov[3:6, 3:6] = np.eye(3) * np.radians(3) ** 2
             cov[9:, 9:] = np.eye(3) * 0.5 ** 2
-            objs.append(ObjectBelief(id=f"tag{i}", label=spec.label, T_WO=T, twist_W=np.r_[x[3:], 0, 0, 0], cov=cov,
+            objs.append(ObjectBelief(id=i if isinstance(i, str) else f"tag{i}", label=spec.label, T_WO=T, twist_W=np.r_[x[3:], 0, 0, 0], cov=cov,
                                      geom=spec.geom, mass_range=spec.mass_range, friction_range=spec.friction_range,
                                      protected=spec.protected))
         return SceneBelief(stamp=t, objects=objs, supports=[self.support] if self.support else [])

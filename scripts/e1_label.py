@@ -28,12 +28,11 @@ def main():
         if out.exists() and not a.force and json.loads(out.read_text()).get("source") != "gt_cam_auto":
             print(d.name, "has an operator outcome; skipped"); continue
         meta = json.loads((d / "meta.json").read_text())
-        ids = [i for i, s in scene_config.OBJECTS.items() if s.label == meta["object"]]
-        obj = f"tag{ids[0]}"
+        obj = scene_config.id_of(meta["object"])
         T, P, per = gt.tracks(d / "gt_cam", scene_config.OBJECTS, scene_config.TABLE)
         if per.support is None:
             print(d.name, "the overhead camera saw no table frame"); continue
-        rad = {f"tag{i}": s.geom.radius_xy() for i, s in scene_config.OBJECTS.items()}
+        rad = {scene_config.body_id(i): s.geom.radius_xy() for i, s in scene_config.OBJECTS.items()}
         res = gt.label(T, P, obj, per.support, rad)
         res["seen_frac"] = float(np.mean(~np.isnan(P[obj][:, 0])))
         out.write_text(json.dumps(res, indent=1))

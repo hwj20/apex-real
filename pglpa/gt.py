@@ -27,11 +27,12 @@ def tracks(gt_dir, objects, table, cal: dict | None = None) -> tuple[np.ndarray,
     per = AprilTagPerception(objects, table, dist=dist)
     files = sorted(Path(gt_dir).glob("*.jpg"), key=lambda p: float(p.stem))
     T = np.array([float(p.stem) - GT_LAG for p in files])
-    P = {f"tag{i}": np.full((len(files), 3), np.nan) for i in objects}
+    bid = lambda i: i if isinstance(i, str) else f"tag{i}"      # noqa: E731
+    P = {bid(i): np.full((len(files), 3), np.nan) for i in objects}
     for k, f in enumerate(files):
         per.update({"bgr": cv2.imread(str(f)), "K": K, "t": T[k]})
         for i, M in per.raw.items():
-            P[f"tag{i}"][k] = M[:3, 3]
+            P[bid(i)][k] = M[:3, 3]
     return T, P, per
 
 

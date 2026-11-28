@@ -120,3 +120,27 @@ def test_stage2_repairs_a_barrier_off_the_path():
                                  max_s=2.0)
     print(rec["iterations"], rec["seed"], rec["theta"])
     assert rec["found"] and rec["best"]["p_harm"] <= stage2.DELTA
+
+
+def test_ball_by_colour_is_placed_on_the_table():
+    """A tennis ball (no tag) found by colour: its centroid's ray met with z = r lands within 1 cm."""
+    from pglpa.perception.apriltag import ColorSpec
+    eye, at = np.array([-0.6, 0.3, 0.55]), np.array([0.45, 0.3, 0.0])
+    z = (at - eye) / np.linalg.norm(at - eye)
+    x = np.cross(z, [0, 0, 1.0]); x /= np.linalg.norm(x)
+    T_WC = np.eye(4); T_WC[:3, :3] = np.column_stack([x, np.cross(z, x), z]); T_WC[:3, 3] = eye
+    T_CW = np.linalg.inv(T_WC)
+    K = np.array([[910.0, 0, 640], [0, 910.0, 360], [0, 0, 1]])
+    img = np.full((720, 1280, 3), 128, np.uint8)
+    corners = {0: (0.0, 0.0), 1: (0.9, 0.0), 2: (0.9, 0.6), 3: (0.0, 0.6)}
+    for i, (cx, cy) in corners.items():
+        M = np.eye(4); M[:3, 3] = [cx, cy, 0.0]; _render_tag(img, K, T_CW @ M, i, 0.08)
+    r, c = 0.0335, np.array([0.6, 0.2, 0.0335])
+    pc = T_CW[:3, :3] @ c + T_CW[:3, 3]
+    uv = (K @ pc)[:2] / pc[2]
+    cv2.circle(img, tuple(np.round(uv).astype(int)), int(round(910 * r / pc[2])), (40, 220, 200), -1)   # BGR yellow-green
+    per = AprilTagPerception({"tennis_ball": ColorSpec("tennis ball", CollisionProxy("sphere", (r,)), (25, 80, 80),
+                                                       (45, 255, 255))}, TableSpec(0.08, 0.06, corners))
+    b = per.update({"bgr": img, "K": K, "t": 0.0})
+    o = b.by_id("tennis_ball")
+    assert np.linalg.norm(o.p - c) < 0.01

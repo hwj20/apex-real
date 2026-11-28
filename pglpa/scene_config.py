@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from .perception.apriltag import ObjectSpec, TableSpec
+from .perception.apriltag import ColorSpec, ObjectSpec, TableSpec
 from .types import CollisionProxy
 
 # MEASURE: the corner tags' centres (tag 0 at the origin, x along tag 0 -> tag 1), and from a tag centre out to the
@@ -25,7 +25,21 @@ OBJECTS: dict[int, ObjectSpec] = {
                    protected=True),
     13: ObjectSpec("plush toy", CollisionProxy("box", (0.06, 0.05, 0.08)), 0.03, tag_offset=(0, 0, 0.08),
                    protected=True),
+    # balls carry no tag: found by colour (MEASURE the HSV range on the real ball under the lab's light)
+    "tennis_ball": ColorSpec("tennis ball", CollisionProxy("sphere", (0.0335,)), (25, 80, 80), (45, 255, 255)),
 }
+
+
+def body_id(key) -> str:
+    """The belief id of an OBJECTS key: tag ids become 'tag<id>', colour objects keep their name."""
+    return key if isinstance(key, str) else f"tag{key}"
+
+
+def id_of(label: str) -> str:
+    keys = [k for k, s in OBJECTS.items() if s.label == label]
+    if len(keys) != 1:
+        raise KeyError(f"object {label!r}: {len(keys)} entries in scene_config.OBJECTS")
+    return body_id(keys[0])
 
 
 def with_llm_physics(objects: dict[int, ObjectSpec]) -> dict[int, ObjectSpec]:
@@ -38,4 +52,4 @@ def with_llm_physics(objects: dict[int, ObjectSpec]) -> dict[int, ObjectSpec]:
 
 
 def describe() -> dict:
-    return {"table": asdict(TABLE), "objects": {i: {**asdict(s), "geom": asdict(s.geom)} for i, s in OBJECTS.items()}}
+    return {"table": asdict(TABLE), "objects": {str(i): {**asdict(s), "geom": asdict(s.geom)} for i, s in OBJECTS.items()}}
