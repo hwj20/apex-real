@@ -62,7 +62,16 @@ def entry_index(beliefs: list[SceneBelief], obj: str) -> int | None:
     return None
 
 
-def replay(rec, perception, obj: str, log=None, n: int = N) -> dict:
+def launched(beliefs: list[SceneBelief]) -> str | None:
+    first, last = {}, {}
+    for b in beliefs:
+        for o in b.objects:
+            first.setdefault(o.id, o.p); last[o.id] = o.p
+    moved = {k: float(np.linalg.norm(last[k][:2] - first[k][:2])) for k in first}
+    return max(moved, key=moved.get) if moved else None
+
+
+def replay(rec, perception, obj: str | None, log=None, n: int = N) -> dict:
     """rec: d415.Recording; perception: a backend (update(frame) -> SceneBelief); obj: the launched body's id.
     log(belief) is called per frame (beliefs.jsonl). -> {'entry_t', 'predictions': [{after, ...predict()}],
     'frames', 'seen'}."""
@@ -72,7 +81,9 @@ def replay(rec, perception, obj: str, log=None, n: int = N) -> dict:
         beliefs.append(b)
         if log is not None:
             log(b)
-    k0 = entry_index(beliefs, obj)
+    if obj is None:                         # a backend without labels: the launched object is the one that moved most
+        obj = launched(beliefs)
+    k0 = entry_index(beliefs, obj) if obj else None
     out = {"obj": obj, "frames": len(beliefs), "seen": sum(any(o.id == obj for o in b.objects) for b in beliefs),
            "entry_t": None, "predictions": []}
     if k0 is None:

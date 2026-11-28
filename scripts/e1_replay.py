@@ -19,7 +19,10 @@ def backend(name: str):
     if name == "apriltag":
         from pglpa.perception.apriltag import AprilTagPerception
         return AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
-    raise SystemExit(f"backend {name!r} is not written yet (plan §4: depth_cluster, gaussian)")
+    if name == "depth_cluster":
+        from pglpa.perception.depth_cluster import DepthClusterPerception
+        return DepthClusterPerception(scene_config.TABLE)
+    raise SystemExit(f"backend {name!r} is not written yet (plan §4: gaussian)")
 
 
 def main():
@@ -33,7 +36,8 @@ def main():
         out = d / f"replay_{a.backend}"
         out.mkdir(exist_ok=True)
         with open(out / "beliefs.jsonl", "w") as fh:
-            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), scene_config.id_of(meta["object"]),
+            obj = scene_config.id_of(meta["object"]) if a.backend == "apriltag" else None
+            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), obj,
                             log=lambda b: fh.write(json.dumps(to_jsonable(b)) + "\n"))
         e1.save(out / "predictions.json", res)
         print(d.name, f"seen {res['seen']}/{res['frames']}", "entry", res["entry_t"],
