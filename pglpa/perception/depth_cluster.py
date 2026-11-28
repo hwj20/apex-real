@@ -3,7 +3,7 @@ clustered, one primitive per cluster, centroids tracked with the same constant-v
 
 W and the camera pose come from the corner tags exactly as in the apriltag backend (every backend shares the table
 frame); the objects' tags are not used. Per depth frame:
-  points: depth pixels (every STRIDE-th) -> W; keep 8 mm < z < 30 cm inside the table polygon;
+  points: valid depth pixels (thinned to MAX_PTS) -> W; keep 8 mm < z < 30 cm inside the table polygon;
   clusters: 8-connected components of a 1 cm occupancy grid, at least MIN_PTS points;
   primitive: a sphere (r = height / 2, centre fitted to the points with that radius) if the points lie on it
              (RMS residual below SPHERE_FIT r); else a box (the footprint's min-area rectangle, height = the top); the box's xy from its top
@@ -19,7 +19,7 @@ import numpy as np
 from ..types import CollisionProxy, ObjectBelief, SceneBelief
 from .apriltag import AprilTagPerception, CVFilter, TableSpec
 
-STRIDE = 3
+MAX_PTS = 200000        # depth points per frame
 Z_MIN, Z_MAX = 0.008, 0.30
 CELL = 0.01
 MIN_PTS = 25
@@ -47,13 +47,15 @@ class DepthClusterPerception:
         return self.tags.T_WC
 
     def points(self, depth: np.ndarray, K: np.ndarray) -> np.ndarray:
-        h, w = depth.shape
-        v, u = np.mgrid[0:h:STRIDE, 0:w:STRIDE]
-        z = depth[::STRIDE, ::STRIDE]
-        ok = z > 0
-        x = (u[ok] - K[0, 2]) / K[0, 0] * z[ok]
-        y = (v[ok] - K[1, 2]) / K[1, 1] * z[ok]
-        Pc = np.column_stack([x, y, z[ok]])
+        """Every valid depth pixel (thinned evenly to MAX_PTS) -> W, kept if above the table and inside it. The
+        depth is registered to the colour pixels by forward projection: 848x480 depth on 1280x720 colour fills only
+        ~1/3 of the pixels in a dot grid (11/27, real D415), so a pixel stride would alias with the grid."""
+        v, u = np.nonzero(depth > 0)
+        if len(v) > MAX_PTS:
+            k = -(-len(v) // MAX_PTS)
+            v, u = v[::k], u[::k]
+        z = depth[v, u]
+        Pc = np.column_stack([(u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z])
         P = Pc @ self.T_WC[:3, :3].T + self.T_WC[:3, 3]
         keep = (P[:, 2] > Z_MIN) & (P[:, 2] < Z_MAX)
         P = P[keep]

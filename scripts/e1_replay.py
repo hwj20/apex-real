@@ -1,7 +1,7 @@
 """E1 offline replay (plan §6): a perception backend over recorded trials -> replay_<backend>/beliefs.jsonl and
 predictions.json per trial; then, with --eval, the Table III numbers for the trials that have outcome.json.
 
-    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/e1_replay.py --backend apriltag [--eval] trial_dir ...
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/e1_replay.py --backend apriltag|depth_cluster|gaussian [--eval] trial_dir ...
 """
 from __future__ import annotations
 
@@ -15,20 +15,25 @@ from pglpa import d415, e1, scene_config                   # noqa: E402
 from pglpa.types import to_jsonable                         # noqa: E402
 
 
-def backend(name: str):
+def backend(name: str, model: Path):
     if name == "apriltag":
         from pglpa.perception.apriltag import AprilTagPerception
         return AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
     if name == "depth_cluster":
         from pglpa.perception.depth_cluster import DepthClusterPerception
         return DepthClusterPerception(scene_config.TABLE)
-    raise SystemExit(f"backend {name!r} is not written yet (plan §4: gaussian)")
+    if name == "gaussian":
+        from pglpa.perception.gaussian import GaussianPerception, SceneModel
+        return GaussianPerception(SceneModel.load(model), scene_config.TABLE)
+    raise SystemExit(f"unknown backend {name!r}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="apriltag")
     ap.add_argument("--eval", action="store_true")
+    ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model",
+                    help="gaussian: the scene model (scripts/gaussian_build.py)")
     ap.add_argument("trials", nargs="+", type=Path)
     a = ap.parse_args()
     for d in a.trials:
@@ -37,7 +42,7 @@ def main():
         out.mkdir(exist_ok=True)
         with open(out / "beliefs.jsonl", "w") as fh:
             obj = scene_config.id_of(meta["object"]) if a.backend == "apriltag" else None
-            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), obj,
+            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend, a.model), obj,
                             log=lambda b: fh.write(json.dumps(to_jsonable(b)) + "\n"))
         e1.save(out / "predictions.json", res)
         print(d.name, f"seen {res['seen']}/{res['frames']}", "entry", res["entry_t"],

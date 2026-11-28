@@ -19,6 +19,7 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | `pglpa/types.py` | ObjectBelief, SceneBelief, SupportSurface, OutcomeDescriptor, Decision, Action, predicate vocabulary |
 | `pglpa/perception/apriltag.py` | oracle backend. Table frame W from the corner tags (tape-measured map in `scene_config.TABLE`); camera pose from one PnP over all corner tags; a tag on an object's top is cast onto its height plane; constant-velocity Kalman filter per object |
 | `pglpa/perception/depth_cluster.py` | naive baseline: depth above the table, 1 cm grid components, sphere (when the points fit one) or box, constant-velocity tracks, no labels |
+| `pglpa/perception/gaussian.py` | the paper's backend, v1. Offline: multi-view depth of the resting scene fused in W, one Gaussian model per object (5 mm voxels) with the best-fitting primitive as its collision proxy; VLM label and LLM physics. Online: points above the table, ICP of each model at its predicted pose (k-d tree in the object frame), identity on (re)acquire by fit plus camera-facing coverage |
 | `pglpa/graph.py` | risk graph: ρ = w·exp(−τ/τ0)·1[d_min<d0], top-k, trigger r_t > θ |
 | `pglpa/sim/rollout.py` | MuJoCo batched rollouts; per-sample pose, twist, mass and friction; events (fall, contact) |
 | `pglpa/stage1.py` | do-nothing p_null and τ, then the skill grid on the same samples → OutcomeDescriptor |
@@ -54,7 +55,10 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
    `$PY scripts/e1_label.py ~/pglpa_trials/trial_*`
    Then run the replay and evaluation:
    `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*
-   For the baseline row, use `--backend depth_cluster`.`
+   For the baseline row, use `--backend depth_cluster`.
+   For the paper's row, build the scene model first, with the objects resting where the head sees them and the corner tags:
+   `$PY scripts/gaussian_build.py --label` (add `--heads "-20,35;0,35;20,35"` for more views; the head moves),
+   then `--backend gaussian`. `s1_run.py --backend gaussian` uses the same model.
 4. **S1 / M3**: dry by default (decisions only, nothing moves):
    `$PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1`
    Add `--arm` only with someone watching.
@@ -85,12 +89,20 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 3. **BLOCK geometry.** The SO-101 arm, lowered to a target point, lies along the line from its shoulder to that point; it cannot be turned across a path. If the robot faces the oncoming object, the arm meets the path at about 45° and deflects the ball off the table (p_harm ≈ 0.5). If the robot stands at the side edge, the arm crosses the path and blocks it (p_harm 0.00–0.06 for paths within reach). Horizontal reach with a level hand is about 0.33 m from the shoulder, so in S1 the robot stands beside the path, close to it.
 4. **A sliding block stops quickly.** At μ ≈ 0.3 a wooden block sliding at 1 m/s stops after 17 cm. To slide 0.8 m it needs about 2.2 m/s. The ramp speeds have to be set per object (sliders vs rollers).
 5. **Object labels.** The LLM rates a tennis ball, glass marble, empty plastic bottle or plastic knife falling as harmless (w ≤ 0.2), so the graph never fires for them. It rates a glass bottle or jar, egg, ceramic mug or wine glass 0.9–0.95. Suggested S1/S3 pair: **a glass jar or bottle on its side (S1) vs an empty plastic bottle of the same shape (S3)**. Same rolling physics, opposite semantics; that is H2's point. The 8B model is also noisy: "can" 0.8, "wooden block" 0.8.
-6. **The workstation has no GPU.** The `gaussian` backend has to run on styx, or the workstation needs a GPU.
+6. **The workstation has no GPU.** `gaussian` v1 does not need one (below); training a real 3DGS and a 2D segmenter (v2) do. Styx's slice is held by the Qwen server.
 7. **τ0 is derived from the latency budget.** It is not tuned. With τ0 = 1.5 s the graph fired only once τ < 2.4 s, so mid and long scenes would never use the LLM path. Now a w = 0.8 edge fires at τ = 4 s, so τ0 = 4/ln(0.8/0.2) = 2.9 s (`graph.py`). Benign edges (w ≤ θ_r) never fire.
 8. **Stage II has a time problem.** One CEM iteration (8 variants × 16 samples) takes 0.24 s. Within the 0.3 s budget and the deadline that leaves 1–5 iterations. From 4 cm off the path it converges; from 8 cm it does not. The paper's anytime and warm-start idea would fit better if the arm started moving toward the Stage I candidate at once and Stage II refined the goal during the motion. That is a pipeline decision for the authors.
 9. **LLM constraints.**
    - The 8B model kept asking for `no_contact` on the endangered object itself, which any BLOCK has to touch. The schema now gives each predicate kind its own allowed objects, so that request can't be expressed.
    - It then asks for `max_contact_speed ≤ 0.1 m/s` on the ball. No static barrier can meet that against a 0.35 m/s ball. Stage II finds nothing feasible and falls back to the Stage I candidate, recorded in stage2.json. The descriptors (Eq. 4) carry no contact speed, so the model cannot see that no candidate satisfies its constraint.
+
+10. **`gaussian` v1 deviates from plan §4.3** (`perception/gaussian.py`), all for want of a GPU or for the rollouts:
+    - no trained 3DGS: the model's Gaussians are fused 5 mm voxels from the multi-view depth (centre, spread, colour, how many views saw it). v1 uses only the centres, so for v1 nothing is lost; v2's render residual needs real training.
+    - the online mask is geometric (points above the table, gated by each object's predicted pose), not a 2D segmenter.
+    - the collision proxy is the primitive (sphere, box, upright or lying cylinder) that best fits the Gaussians, not a convex decomposition, because the rollouts' rolling contact is defined for round primitives.
+    - angular velocity is not filtered; rotation comes from ICP, and the rollouts derive spin from v for rolling shapes.
+    - synthetic results (ray-cast D415-like depth, noise σ = 2–4 mm at 1 m): model sizes within 1 mm (2 mm noise); a rolling jar tracked to 0.7–1.4 mm, v within 0.02 m/s; 46 ms per update (22 Hz, target ≥ 15).
+11. **The D415 depth, registered to the 1280×720 colour, is a dot grid**: forward projection of 848×480 depth fills about a third of the colour pixels (real recording 11/27). A strided pixel grid aliases with it, so the depth backends now take every valid pixel. Random depth noise on the floor at 1.5 m: σ ≈ 3.2 mm pixel to pixel.
 
 ## Fixed on 11/27 (affect earlier numbers)
 
@@ -100,4 +112,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-the `gaussian` backend (the paper's own, M5); the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.
+`gaussian` v2 (trained 3DGS, render residual); the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.
