@@ -106,7 +106,7 @@ def render(belief: SceneBelief, sub, screen) -> str:
     objs = {o.id: o for o in belief.objects}
     lines = ["Objects on the table (W: metres, table frame):"]
     for o in belief.objects:
-        lines.append(f"- {o.id}: {o.label}{' (to protect)' if o.protected else ''}, at ({o.p[0]:.2f}, {o.p[1]:.2f}), "
+        lines.append(f"- id {o.id}: {o.label}{' (to protect)' if o.protected else ''}, at ({o.p[0]:.2f}, {o.p[1]:.2f}), "
                      f"moving {float((o.v[:2] ** 2).sum()) ** 0.5:.2f} m/s")
     lines.append("Risky relations:")
     for e in sub.edges:
@@ -117,7 +117,7 @@ def render(belief: SceneBelief, sub, screen) -> str:
     if screen.hazard:
         haz = objs[screen.hazard]
         lines.append(f"If the robot does nothing: harm in {screen.p_null * 100:.0f}% of simulated futures, the first "
-                     f"involving the {haz.label}, about {screen.tau:.2f} s from now.")
+                     f"involving the {haz.label} (id {haz.id}, the endangered object), about {screen.tau:.2f} s from now.")
     lines.append("Candidate interventions (simulated on the same futures):")
     for k, (a, o) in enumerate(screen.candidates):
         lines.append(f"[{k}] {a.skill} with the {a.arm} arm: harm still in {o.p_harm * 100:.0f}% of futures, time "
@@ -142,6 +142,28 @@ DECISION_SCHEMA = {
 }
 
 
+def decision_schema(belief: SceneBelief, hazard: str | None) -> dict:
+    """DECISION_SCHEMA with each predicate kind's objects spelled out for this scene: no_contact only names objects
+    other than the endangered one (any intervention touches that one; 11/27 the 8B model asked for no_contact on the
+    egg it had to block, every time), the others any object on the table. Only meaningful predicates can be said."""
+    ids = [o.id for o in belief.objects]
+    others = [i for i in ids if i != hazard]
+    kinds = []
+    for kind in PREDICATES:
+        objs = others if kind == "no_contact" else ids
+        if not objs:
+            continue
+        props = {"kind": {"type": "string", "enum": [kind]}, "object": {"type": "string", "enum": objs}}
+        req = ["kind", "object"]
+        if kind == "max_contact_speed":
+            props["bound"] = {"type": "number", "enum": [0.1, 0.3]}
+            req.append("bound")
+        kinds.append({"type": "object", "properties": props, "required": req, "additionalProperties": False})
+    sch = json.loads(json.dumps(DECISION_SCHEMA))
+    sch["properties"]["constraints"]["items"] = {"anyOf": kinds}
+    return sch
+
+
 def arbitrate(belief: SceneBelief, sub, screen) -> tuple[Decision, dict]:
     """-> (Decision, record for llm.json: prompt, raw reply, latency)."""
     vocab = "\n".join(f"- {k}: {v}" for k, v in PREDICATES.items())
@@ -149,7 +171,7 @@ def arbitrate(belief: SceneBelief, sub, screen) -> tuple[Decision, dict]:
               f"Decide whether the robot should step in, and if so with which candidate.\n\n{render(belief, sub, screen)}"
               f"\n\nAnswer: intervene (true/false), a one-sentence reason, the index of the best candidate (-1 if "
               f"none), and any constraints the motion must respect, chosen only from this list:\n{vocab}")
-    ans, raw, dt = chat_json(prompt, DECISION_SCHEMA, max_tokens=160)
+    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard), max_tokens=160)
     k = int(ans.get("candidate", -1))
     ok = 0 <= k < len(screen.candidates)
     cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]

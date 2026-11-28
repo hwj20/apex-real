@@ -117,10 +117,11 @@ class Predicate:
 
 
 PREDICATES = {
-    "no_contact": "no contact between the robot and the named object (args: object)",
+    "no_contact": "no contact between the robot and the named object - an object other than the endangered one, "
+                  "which any intervention has to touch (args: object)",
     "stay_upright": "the named object ends upright (args: object)",
-    "max_contact_speed": "contact with the named object below a speed bound from the fixed set {0.1, 0.3} m/s "
-                         "(args: object, bound)",
+    "max_contact_speed": "the robot touches the named object (the endangered one, say) no faster than a bound from "
+                         "the fixed set {0.1, 0.3} m/s (args: object, bound)",
     "keep_on_support": "the named object stays on the table (args: object)",
 }
 

@@ -16,9 +16,14 @@ import numpy as np
 
 from .types import ObjectBelief, SceneBelief
 
-TAU0 = 1.5          # s: how fast risk fades with the time to the event
+THETA_R = 0.2       # trigger threshold on r_t; an edge with w <= THETA_R (benign) never triggers, however close
+# TAU0 from the latency budget, not tuned: an edge of a clearly harmful pair (W_REF) must trigger while the full
+# channel still fits, i.e. at tau = T_TRIGGER: W_REF exp(-T_TRIGGER / TAU0) = THETA_R. T_TRIGGER = M1's frame age
+# 0.25 + Stage I 0.35 + LLM p90 1.2 + Stage II 0.3 + arm ~1.0 + reserve 0.9 s (11/27). With 1.5 s it fired only
+# below 2.4 s, too late for anything but the reflex path.
+W_REF, T_TRIGGER = 0.8, 4.0
+TAU0 = T_TRIGGER / np.log(W_REF / THETA_R)          # 2.9 s
 D0 = 0.03           # m: a pass closer than this counts as a meeting
-THETA_R = 0.2       # trigger threshold on r_t
 TOP_K = 3
 HORIZON = 6.0       # s: the longest event time the plan designs for (the 'long' level, §2)
 

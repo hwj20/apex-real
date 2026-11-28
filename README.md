@@ -17,6 +17,7 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | `pglpa/graph.py` | risk graph: ρ = w·exp(−τ/τ0)·1[d_min<d0], top-k, trigger r_t > θ |
 | `pglpa/sim/rollout.py` | MuJoCo batched rollouts; per-sample pose, twist, mass and friction; events (fall, contact) |
 | `pglpa/stage1.py` | do-nothing p_null and τ, then the skill grid on the same samples → OutcomeDescriptor |
+| `pglpa/stage2.py` | CEM over the chosen skill's parameters under the LLM's predicates; anytime against the deadline; falls back to the Stage I candidate |
 | `pglpa/skills.py` | BLOCK and PUSH: geometry, sim bodies, arm goals, IK feasibility (the Pi's own kinematics) |
 | `pglpa/llm.py` | arbitration (vLLM JSON schema, fixed predicate vocabulary); cached vulnerability w and physics ranges per label |
 | `pglpa/pipeline.py` | Alg. 1: graph → Stage I → reflex if the margin < LLM latency → LLM → action. Methods: pglpa_full (Stage II pending), pglpa_stage1, llm_graph, reactive_ttc |
@@ -49,6 +50,8 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | AprilTag perception | 1.4 ms | 1.9 ms | 0.1 s (with graph) |
 | risk graph | 0.2 ms | 0.3 ms | |
 | Stage I (16 samples × 3 candidates) | 0.23 s | 0.28 s | 0.3 s |
+| Stage I, side layout (8 candidates, batched) | 0.33–0.42 s | | 0.3 s |
+| Stage II (one CEM iteration) | 0.24 s | | 0.3 s |
 | LLM arbitration (qwen3-vl-8b FP8) | 0.47 s | 1.17 s | 1–2 s |
 | arm | not measured (needs supervision) | | 0.5–1.5 s |
 
@@ -62,6 +65,11 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 4. **A sliding block stops quickly.** At μ ≈ 0.3 a wooden block sliding at 1 m/s stops after 17 cm. To slide 0.8 m it needs about 2.2 m/s. The ramp speeds have to be set per object (sliders vs rollers).
 5. **Object labels.** The LLM rates a tennis ball, can or plastic knife falling as harmless (w ≤ 0.2), so the risk graph will not trigger on them in S1. Use a glass of water, an egg or a wooden block (w 0.8–0.9), or keep the benign ones for S3.
 6. **The workstation has no GPU.** The `gaussian` backend has to run on styx, or the workstation needs a GPU.
+7. **τ0 is derived from the latency budget.** It is not tuned. With τ0 = 1.5 s the graph fired only once τ < 2.4 s, so mid and long scenes would never use the LLM path. Now a w = 0.8 edge fires at τ = 4 s, so τ0 = 4/ln(0.8/0.2) = 2.9 s (`graph.py`). Benign edges (w ≤ θ_r) never fire.
+8. **Stage II has a time problem.** One CEM iteration (8 variants × 16 samples) takes 0.24 s. Within the 0.3 s budget and the deadline that leaves 1–5 iterations. From 4 cm off the path it converges; from 8 cm it does not. The paper's anytime and warm-start idea would fit better if the arm started moving toward the Stage I candidate at once and Stage II refined the goal during the motion. That is a pipeline decision for the authors.
+9. **LLM constraints.**
+   - The 8B model kept asking for `no_contact` on the endangered object itself, which any BLOCK has to touch. The schema now gives each predicate kind its own allowed objects, so that request can't be expressed.
+   - It then asks for `max_contact_speed ≤ 0.1 m/s` on the ball. No static barrier can meet that against a 0.35 m/s ball. Stage II finds nothing feasible and falls back to the Stage I candidate, recorded in stage2.json. The descriptors (Eq. 4) carry no contact speed, so the model cannot see that no candidate satisfies its constraint.
 
 ## Fixed on 11/27 (affect earlier numbers)
 
@@ -71,4 +79,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`depth_cluster` and `gaussian` backends; Stage II (CEM); VLM-direct baseline; GT-camera labelling tool (no camera yet); result aggregation for Tables II and IV; ramp CAD.
+`depth_cluster` and `gaussian` backends; VLM-direct baseline; GT-camera labelling tool (no camera yet); result aggregation for Tables II and IV; ramp CAD.
