@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import graph, llm, skills, stage1                      # noqa: E402
+from pglpa import graph, llm, skills, stage1, stage2              # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception, ObjectSpec  # noqa: E402
 from pglpa.types import CollisionProxy, ObjectBelief, SceneBelief, SupportSurface  # noqa: E402
 
@@ -32,12 +32,13 @@ def stats(v):
 
 def scene():
     table = SupportSurface("table", np.array([[0, 0], [1.2, 0], [1.2, 0.6], [0, 0.6]], float))
-    T = np.eye(4); T[:3, 3] = [0.3, 0.3, 0.025]
+    T = np.eye(4); T[:3, 3] = [0.3, 0.12, 0.025]
     cov = np.diag([0.005 ** 2] * 3 + [np.radians(2) ** 2] * 3 + [0.03 ** 2] * 3 + [0.1 ** 2] * 3)
     ph = llm.physics_ranges("egg")
-    o = ObjectBelief("egg", "egg", T, np.r_[0.5, 0, 0, 0, 0, 0], cov, CollisionProxy("sphere", (0.025,)),
+    o = ObjectBelief("egg", "egg", T, np.r_[0.35, 0, 0, 0, 0, 0], cov, CollisionProxy("sphere", (0.025,)),
                      tuple(ph["mass"]), tuple(ph["friction"]))
-    Tb = np.eye(4); Tb[:3, :3] = [[-1, 0, 0], [0, -1, 0], [0, 0, 1]]; Tb[:3, 3] = [1.45, 0.3, -0.75]
+    # the robot beside the path at the table's side edge (README finding 3)
+    Tb = np.eye(4); Tb[:3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]; Tb[:3, 3] = [1.0, -0.2, -0.75]
     robot = skills.RobotPose.from_mount(Tb, {"left": (0.071, 0.221, 0.752), "right": (0.071, -0.221, 0.752)},
                                         {"left": np.array([0.22, 0.2, 0.85]), "right": np.array([0.22, -0.2, 0.85])})
     return SceneBelief(0.0, [o], [table]), robot
@@ -79,6 +80,16 @@ def main():
     for _ in range(8):
         d, rec = llm.arbitrate(b, g, s); lt.append(rec["latency_s"])
     out["llm_arbitrate"] = {**stats(lt), "model": llm.MODEL}
+    # 6. Stage II: one CEM iteration's time (the budget decides how many fit)
+    it = []
+    for k in range(3):
+        a0 = s.candidates[0][0] if s.candidates else None
+        if a0 is None:
+            break
+        _, rec = stage2.synthesize(a0, [], b, g, W, robot, s.tau, seed_rng=k, max_s=0.01)
+        it += [i["seconds"] for i in rec["iterations"]]
+    if it:
+        out["stage2_iteration"] = stats(it)
     if a.arm:
         out["arm"] = measure_arm(r)
     p = Path.home() / "pglpa_trials" / f"m1_latency_{time.strftime('%m%d_%H%M%S')}.json"
@@ -86,7 +97,8 @@ def main():
     p.write_text(json.dumps(out, indent=1))
     print(f"| stage | median (s) | p90 (s) | budget (s) |\n|---|---|---|---|")
     for k, bud in (("frame_request", "-"), ("frame_age_at_arrival", "-"), ("perception_apriltag", "0.1 (with graph)"),
-                   ("graph", "0.1 (with perception)"), ("stage1", "0.3"), ("llm_arbitrate", "1-2"), ("arm", "0.5-1.5")):
+                   ("graph", "0.1 (with perception)"), ("stage1", "0.3"), ("llm_arbitrate", "1-2"),
+                   ("stage2_iteration", "0.3 (all iterations)"), ("arm", "0.5-1.5")):
         if k in out and "median" in out[k]:
             print(f"| {k} | {out[k]['median']:.3f} | {out[k]['p90']:.3f} | {bud} |")
     print(p)

@@ -51,20 +51,22 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
    `$PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1`
    Add `--arm` only with someone watching.
 
-## M1 measurements (11/27, 2.4 GHz Wi-Fi)
+## M1 measurements (11/27 evening, 2.4 GHz Wi-Fi, `scripts/m1_latency.py`; egg rolling at 0.35 m/s, robot beside the path)
 
 | stage | median | p90 | budget |
 |---|---|---|---|
-| frame request (640 px) | 0.24 s | 0.30 s | — |
-| frame age on arrival | 0.23 s | 0.26 s | — |
+| frame request (640 px) | 0.21 s | 0.26 s | — |
+| frame age on arrival | 0.21 s | 0.26 s | — |
 | frame request (1280 px) | 0.38 s | — | — |
-| AprilTag perception | 1.4 ms | 1.9 ms | 0.1 s (with graph) |
-| risk graph | 0.2 ms | 0.3 ms | |
-| Stage I (16 samples × 3 candidates) | 0.23 s | 0.28 s | 0.3 s |
-| Stage I, side layout (8 candidates, batched) | 0.33–0.42 s | | 0.3 s |
-| Stage II (one CEM iteration) | 0.24 s | | 0.3 s |
-| LLM arbitration (qwen3-vl-8b FP8) | 0.47 s | 1.17 s | 1–2 s |
+| AprilTag perception | 5 ms | 5 ms | 0.1 s (with graph) |
+| risk graph | < 1 ms | | |
+| Stage I (16 samples; null + 8 candidates, batched) | 0.42 s | 0.44 s | **0.3 s: over** |
+| LLM arbitration (qwen3-vl-8b FP8 on styx) | 0.63 s | 1.34 s | 1–2 s |
+| Stage II, one CEM iteration (8 × 16 rollouts) | 0.27 s | 0.27 s | 0.3 s for all |
 | arm | not measured (needs supervision) | | 0.5–1.5 s |
+
+Full channel before the arm: about 1.6 s median, 2.3 s at p90. The graph fires at τ ≈ 4 s for w = 0.8, so roughly 0.7–1.4 s is left for the arm.
+Stage I's time is physics: about 240k MuJoCo steps across 10 threads. Fewer samples, fewer candidates, or more cores would fix it; the authors decide.
 
 On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recording takes 12 s to copy.
 
