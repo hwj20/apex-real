@@ -8,6 +8,10 @@ export PYTHONPATH=~/Documents/personal/pglpa
 $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 ```
 
+## Hardware answers (Wanjing, 11/27)
+- Tactile fingertips: not installed; no touch-based checks in the pipeline.
+- Wrist cameras and everything else on the robot: available.
+
 ## Modules (plan §3)
 
 | module | what |
