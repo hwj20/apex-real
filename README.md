@@ -14,6 +14,7 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 |---|---|
 | `pglpa/types.py` | ObjectBelief, SceneBelief, SupportSurface, OutcomeDescriptor, Decision, Action, predicate vocabulary |
 | `pglpa/perception/apriltag.py` | oracle backend. Table frame W from the corner tags (tape-measured map in `scene_config.TABLE`); camera pose from one PnP over all corner tags; a tag on an object's top is cast onto its height plane; constant-velocity Kalman filter per object |
+| `pglpa/perception/depth_cluster.py` | naive baseline: depth above the table, 1 cm grid components, sphere (when the points fit one) or box, constant-velocity tracks, no labels |
 | `pglpa/graph.py` | risk graph: ρ = w·exp(−τ/τ0)·1[d_min<d0], top-k, trigger r_t > θ |
 | `pglpa/sim/rollout.py` | MuJoCo batched rollouts; per-sample pose, twist, mass and friction; events (fall, contact) |
 | `pglpa/stage1.py` | do-nothing p_null and τ, then the skill grid on the same samples → OutcomeDescriptor |
@@ -48,7 +49,8 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
    Label each trial from its overhead frames. This writes `outcome.json` and `outcome.png`:
    `$PY scripts/e1_label.py ~/pglpa_trials/trial_*`
    Then run the replay and evaluation:
-   `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*`
+   `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*
+   For the baseline row, use `--backend depth_cluster`.`
 4. **S1 / M3**: dry by default (decisions only, nothing moves):
    `$PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1`
    Add `--arm` only with someone watching.
@@ -94,4 +96,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`depth_cluster` and `gaussian` backends; the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.
+the `gaussian` backend (the paper's own, M5); the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.
