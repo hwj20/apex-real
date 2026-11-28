@@ -29,6 +29,12 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | `pglpa/scene_config.py` | table tag map and object tags: **values to measure** |
 | Pi: `xlerobot_api/record.py` | `POST /record/start {name, seconds}`, `/record/stop`, `GET /record`; writes to the Pi's `~/pglpa_rec/<name>/` |
 
+## Things to print
+
+- `print/pglpa_tags.pdf`: corner tags 0–3 (80 mm) and object tags 10–21 (30 mm; 40 mm reads better at the far end).
+- `print/charuco_gt_calib.pdf`: calibration board for the overhead ground-truth camera. Print at 100%.
+- `print/ramp.stl` (`print/ramp.py`): launch ramp, 4°, 330 × 142 mm, fits the Voron bed. Card slots every 20 mm put the start 2.8–21 mm above the exit, so a tennis ball leaves at 0.19–0.51 m/s, i.e. τ ≈ 1.8–5 s over 0.9 m. Each level is then calibrated with dry runs.
+
 ## Run order
 
 1. **Setup** (needs the user): print `print/pglpa_tags.pdf`. Put corner tags 0–3 on the table corners. Tape-measure their centres into `scene_config.TABLE.corners_W`. Put object tags flat on top of the objects and measure the objects into `scene_config.OBJECTS`.
@@ -68,7 +74,7 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 2. **D415 depth runs at 10 Hz, not the configured 15** (v4l2 Z16 848×480 on the Pi).
 3. **BLOCK geometry.** The SO-101 arm, lowered to a target point, lies along the line from its shoulder to that point; it cannot be turned across a path. If the robot faces the oncoming object, the arm meets the path at about 45° and deflects the ball off the table (p_harm ≈ 0.5). If the robot stands at the side edge, the arm crosses the path and blocks it (p_harm 0.00–0.06 for paths within reach). Horizontal reach with a level hand is about 0.33 m from the shoulder, so in S1 the robot stands beside the path, close to it.
 4. **A sliding block stops quickly.** At μ ≈ 0.3 a wooden block sliding at 1 m/s stops after 17 cm. To slide 0.8 m it needs about 2.2 m/s. The ramp speeds have to be set per object (sliders vs rollers).
-5. **Object labels.** The LLM rates a tennis ball, can or plastic knife falling as harmless (w ≤ 0.2), so the risk graph will not trigger on them in S1. Use a glass of water, an egg or a wooden block (w 0.8–0.9), or keep the benign ones for S3.
+5. **Object labels.** The LLM rates a tennis ball, glass marble, empty plastic bottle or plastic knife falling as harmless (w ≤ 0.2), so the graph never fires for them. It rates a glass bottle or jar, egg, ceramic mug or wine glass 0.9–0.95. Suggested S1/S3 pair: **a glass jar or bottle on its side (S1) vs an empty plastic bottle of the same shape (S3)**. Same rolling physics, opposite semantics; that is H2's point. The 8B model is also noisy: "can" 0.8, "wooden block" 0.8.
 6. **The workstation has no GPU.** The `gaussian` backend has to run on styx, or the workstation needs a GPU.
 7. **τ0 is derived from the latency budget.** It is not tuned. With τ0 = 1.5 s the graph fired only once τ < 2.4 s, so mid and long scenes would never use the LLM path. Now a w = 0.8 edge fires at τ = 4 s, so τ0 = 4/ln(0.8/0.2) = 2.9 s (`graph.py`). Benign edges (w ≤ θ_r) never fire.
 8. **Stage II has a time problem.** One CEM iteration (8 variants × 16 samples) takes 0.24 s. Within the 0.3 s budget and the deadline that leaves 1–5 iterations. From 4 cm off the path it converges; from 8 cm it does not. The paper's anytime and warm-start idea would fit better if the arm started moving toward the Stage I candidate at once and Stage II refined the goal during the motion. That is a pipeline decision for the authors.
@@ -84,4 +90,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`depth_cluster` and `gaussian` backends; VLM-direct baseline; colour tracking for balls in the ground truth (they carry no tag); the ground-truth camera's exposure lag (`gt.GT_LAG`); result aggregation for Tables II and IV; ramp CAD.
+`depth_cluster` and `gaussian` backends; VLM-direct baseline; the ground-truth camera's exposure lag (`gt.GT_LAG`); result aggregation for Tables II and IV; ramp CAD.
