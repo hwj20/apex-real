@@ -75,8 +75,9 @@ def vulnerability(label_a: str, label_b: str) -> float:
             f"injury, mess, and harm to a soft or valuable thing. Answer with a number from 0 (harmless) to 1 "
             f"(clearly harmful), and one short reason.",
             {"type": "object", "properties": {"w": {"type": "number", "minimum": 0, "maximum": 1},
-                                              "reason": {"type": "string"}}, "required": ["w", "reason"]},
-            max_tokens=60)
+                                              "reason": {"type": "string", "maxLength": 160}},
+             "required": ["w", "reason"]},
+            max_tokens=120)              # 60 cut a reason mid-string: truncated JSON (11/27)
         c[key] = {"w": float(ans["w"]), "reason": ans["reason"]}
         _save(c)
     return c[key]["w"]
@@ -130,7 +131,7 @@ DECISION_SCHEMA = {
     "type": "object",
     "properties": {
         "intervene": {"type": "boolean"},
-        "reason": {"type": "string"},
+        "reason": {"type": "string", "maxLength": 300},
         "candidate": {"type": "integer"},
         "constraints": {"type": "array", "items": {
             "type": "object",
@@ -171,7 +172,7 @@ def arbitrate(belief: SceneBelief, sub, screen) -> tuple[Decision, dict]:
               f"Decide whether the robot should step in, and if so with which candidate.\n\n{render(belief, sub, screen)}"
               f"\n\nAnswer: intervene (true/false), a one-sentence reason, the index of the best candidate (-1 if "
               f"none), and any constraints the motion must respect, chosen only from this list:\n{vocab}")
-    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard), max_tokens=160)
+    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard), max_tokens=300)
     k = int(ans.get("candidate", -1))
     ok = 0 <= k < len(screen.candidates)
     cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]
