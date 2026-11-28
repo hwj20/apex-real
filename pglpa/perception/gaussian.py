@@ -1,28 +1,33 @@
-"""gaussian: the paper's perception backend (plan §4.3), v1.
+"""gaussian: the paper's perception backend (plan §4.3), v1.1 (11/27 night, after the first real table).
 
 Offline (build): the head looks at the resting scene from a few views; each view's depth goes into W through the
-camera pose from the corner tags; everything above the table is fused. Separate objects are separate 3D clusters
-(objects rest apart on the table, so this is the multi-view grouping: every view's points vote by where they land in
-W). Each object becomes a set of Gaussians in its own frame (a 5 mm voxel's mean = the centre, its spread = the
-scale, the views that saw it = the opacity) plus a collision proxy: the primitive (sphere, box, upright or lying
-cylinder) whose surface best explains the Gaussian centres seen from all sides. label(): the VLM names each object
-from a crop, the language model gives its mass and friction ranges (cached).
+camera pose from the corner tags; everything above the table is fused. Objects: with the VLM's boxes (vlm_boxes, one
+call on the first view: names and boxes), each fused point goes to the smallest box it projects into, then to that
+box's biggest 3D-connected piece; without boxes, separate 3D clusters (fine on a sparse table, merges touching
+objects on a real one). Each object becomes a set of Gaussians in its own frame (a 5 mm voxel's mean = the centre,
+its mean colour, its spread = the scale, the views that saw it = the opacity) plus a collision proxy: the primitive
+(sphere, box, upright or lying cylinder) fitted to the points' distances to its surface AND to how far its surface
+sits in space the cameras saw through (free space: a partial view otherwise lets a primitive swell into the unseen).
+The VLM's name gives the language model's mass and friction ranges (cached).
 
-Online (update): per depth frame, the points above the table (the same as depth_cluster). Each tracked object takes
-the points within its bounding radius of its predicted pose and registers its Gaussian centres to them (ICP,
-observed -> model nearest neighbour, so a partial view is fine); the pose feeds the constant-velocity filter, the
-ICP residual its measurement noise. Points no track claims are clustered and matched to the objects not currently
-tracked by the best ICP fit over a few yaws (identity, shape and semantics come from the model, not per frame).
+Online (update): per depth frame, the points above the table with their colours. Each tracked object registers its
+Gaussians to the observed points within 2 cm of its surface at its predicted pose (ICP, observed -> model nearest
+neighbour in position and colour; a ball around the centre would take touching neighbours' points), all tracked
+objects in parallel; the pose feeds the constant-velocity filter, the ICP residual its measurement noise. A lost
+object is looked for first where it was last seen (the rest pose to start), then (one lost object per frame) by the
+best ICP fit over the clusters of points no tracked object explains, accepted only if its camera-facing surface is
+seen (identity, shape and semantics come from the model, not per frame).
 
-Deviations from the plan, to report (§9): no trained 3DGS yet (v1 uses only the Gaussians' centres, so the fused
-voxels stand in; training needs the GPU, which the Qwen server holds); the online mask is geometric (above the table,
-gated by the predicted pose) instead of a 2D segmenter (no GPU for one at 15 Hz); the collision proxy is the best
-primitive, not a convex decomposition (the rollouts' rolling contact is defined for round primitives); rotation comes
-from ICP but angular velocity is not filtered (the rollouts derive spin from v for rolling shapes).
+Deviations from the plan, to report (§9): no trained 3DGS yet (v1 uses the Gaussians' centres and colours, so the
+fused voxels stand in; training needs the GPU, which the Qwen server holds); the online mask is geometric (near the
+predicted surface) instead of a 2D segmenter (no GPU for one at 15 Hz); the collision proxy is the best primitive,
+not a convex decomposition (the rollouts' rolling contact is defined for round primitives); rotation comes from ICP
+but angular velocity is not filtered (the rollouts derive spin from v for rolling shapes).
 """
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +46,8 @@ NOISE_MIN = 0.002       # m, floor of the position measurement noise
 LOST_S = 1.0
 COVER_R = 0.012         # m
 COVER_MIN = 0.6         # share of the camera-facing model seen, to (re)acquire an object
+W_RGB = 0.02            # m per unit of colour distance (0-1 RGB) in the registration's nearest neighbour
+MAX_PTS = 200000        # depth points per frame (as depth_cluster)
 
 
 @dataclass
@@ -120,10 +127,65 @@ def _frame(kind: str, q: np.ndarray):
     return (abs(r), abs(hh)), np.column_stack([up, np.cross(ax, up), ax]), np.array([cx, cy, abs(r)])
 
 
-def fit_proxy(P: np.ndarray) -> tuple[CollisionProxy, np.ndarray, dict]:
-    """The primitive whose surface best explains points P (W, an object resting on z = 0, seen from around) ->
-    (proxy, T_WO of its frame, {kind: rms}). Each candidate's parameters are least-squares fits of the points'
-    distances to its surface (the bounding rectangle and the top only start it: depth noise pushes extremes out)."""
+def _unit_surface(kind: str, n: int = 400) -> np.ndarray:
+    """Fixed samples on the unit primitive's surface (sphere r 1; box half-sizes 1; cylinder r 1, half height 1)."""
+    rng = np.random.default_rng(0)
+    if kind == "sphere":
+        d = rng.normal(size=(n, 3))
+        return d / np.linalg.norm(d, axis=1, keepdims=True)
+    if kind == "box":
+        q = rng.uniform(-1, 1, (n, 3))
+        ax = rng.integers(0, 3, n)
+        q[np.arange(n), ax] = np.sign(rng.uniform(-1, 1, n))
+        return q
+    a = rng.uniform(0, 2 * np.pi, n)
+    z = rng.uniform(-1, 1, n)
+    cap = rng.uniform(0, 1, n) < 0.3
+    r = np.where(cap, np.sqrt(rng.uniform(0, 1, n)), 1.0)
+    z = np.where(cap, np.sign(z), z)
+    return np.column_stack([r * np.cos(a), r * np.sin(a), z])
+
+
+def _scale(kind: str, size) -> np.ndarray:
+    if kind == "sphere":
+        return np.full(3, size[0])
+    if kind == "box":
+        return np.asarray(size, float)
+    return np.array([size[0], size[0], size[1]])
+
+
+def _seen_through(views, X: np.ndarray, tol: float = 0.015) -> np.ndarray:
+    """How far (m) past each point X (W) some view's depth saw, i.e. how deep X sits in space a camera saw to be
+    empty (0 where every view saw X's surface, saw in front of it, or saw nothing there)."""
+    worst = np.zeros(len(X))
+    for T_WC, K, D in views:
+        Xc = (X - T_WC[:3, 3]) @ T_WC[:3, :3]
+        z = Xc[:, 2]
+        ok = z > 0.05
+        u = np.round(Xc[:, 0] / np.where(ok, z, 1) * K[0, 0] + K[0, 2]).astype(int)
+        v = np.round(Xc[:, 1] / np.where(ok, z, 1) * K[1, 1] + K[1, 2]).astype(int)
+        ok &= (u >= 0) & (u < D.shape[1]) & (v >= 0) & (v < D.shape[0])
+        d = np.zeros(len(X))
+        d[ok] = D[v[ok], u[ok]]
+        worst = np.maximum(worst, np.where(ok & (d > 0), np.maximum(d - z - tol, 0), 0))
+    return worst
+
+
+def dense_depth(depth: np.ndarray, k: int = 5) -> np.ndarray:
+    """The D415's registered depth fills a dot grid (~1/3 of the colour pixels): each empty pixel takes the mean
+    of the valid ones within k x k (0 where there are none), for looking depth up at arbitrary pixels."""
+    m = (depth > 0).astype(np.float32)
+    s = cv2.blur(depth.astype(np.float32), (k, k))
+    c = cv2.blur(m, (k, k))
+    return np.where(depth > 0, depth, np.where(c > 0, s / np.maximum(c, 1e-6), 0)).astype(np.float32)
+
+
+def fit_proxy(P: np.ndarray, views: list | None = None) -> tuple[CollisionProxy, np.ndarray, dict]:
+    """The primitive whose surface best explains points P (W, an object resting on z = 0) -> (proxy, T_WO of its
+    frame, {kind: rms}). Each candidate's parameters are least-squares fits of: the points' distances to its surface,
+    and (views: [(T_WC, K, dense depth)]) how deep its surface sits in space the cameras saw through. Without the
+    second term a view from one side lets a primitive swell into the unseen space behind (11/27 night, real table:
+    a 16 m sphere through a flat object's visible face). The bounding rectangle and the top only start the fit."""
     Q = P if len(P) <= 800 else P[np.random.default_rng(0).choice(len(P), 800, replace=False)]
     top = float(np.percentile(P[:, 2], 98))
     (cx, cy), (a, b), ang = cv2.minAreaRect(P[:, :2].astype(np.float32))
@@ -135,9 +197,15 @@ def fit_proxy(P: np.ndarray) -> tuple[CollisionProxy, np.ndarray, dict]:
     for name, q0 in starts.items():
         kind = name.split("_")[0]
 
-        def cost(q, kind=kind, name=name):
+        U = _unit_surface(kind)
+
+        def cost(q, kind=kind, name=name, U=U):
             size, R, c = _frame(name, q)
-            return float(np.mean(_sdf(kind, size, (Q - c) @ R) ** 2))
+            e = float(np.mean(_sdf(kind, size, (Q - c) @ R) ** 2))
+            if views:
+                X = (U * _scale(kind, size)) @ R.T + c
+                e += float(np.mean(np.minimum(_seen_through(views, X), 0.05) ** 2))
+            return e
         step = [0.005 if i != 2 or name in ("sphere", "cylinder") else 0.2 for i in range(len(q0))]
         q = _nelder_mead(cost, q0, step)
         e = float(np.sqrt(cost(q)))
@@ -169,33 +237,59 @@ class SceneModel:
         self.objects = {o.id: o for o in objects}
 
     @classmethod
-    def build(cls, frames: list[dict], table: TableSpec, dist=None, stride: int = 2) -> "SceneModel":
-        """frames: static views of the resting scene ({'bgr', 'K', 'depth'}), each seeing some corner tags."""
+    def build(cls, frames: list[dict], table: TableSpec, dist=None, stride: int = 2,
+              boxes: list | None = None) -> "SceneModel":
+        """frames: static views of the resting scene ({'bgr', 'K', 'depth'}), each seeing some corner tags.
+        boxes: [(name, (x0, y0, x1, y1) pixels in frames[0])], the VLM's objects (vlm_boxes): each fused point goes
+        to the smallest box it projects into in the first view, then to that box's biggest 3D-connected piece (a box
+        also covers what is behind and beside its object). Without boxes, objects are the separate clusters on the
+        table (11/27 night, real table: touching objects merge, so clutter needs the boxes)."""
         dc = DepthClusterPerception(table, dist)
         P, C, V = [], [], []
+        T0 = K0 = None
+        views = []
+        pick = set(np.linspace(0, len(frames) - 1, min(4, len(frames))).round().astype(int))
         for k, f in enumerate(frames):
             dc.tags.update({**f, "t": float(k)})
             if dc.T_WC is None or f.get("depth") is None:
                 continue
+            if k == 0:
+                T0, K0 = dc.T_WC.copy(), np.asarray(f["K"], float)
+            if k in pick:
+                views.append((dc.T_WC.copy(), np.asarray(f["K"], float), dense_depth(f["depth"])))
             Pk, Ck = _points_with_colour(dc, f, stride)
             P.append(Pk); C.append(Ck); V.append(np.full(len(Pk), k))
         if not P:
             raise RuntimeError("no view saw the corner tags (with depth): no table frame to build in")
         P, C, V = np.vstack(P), np.vstack(C), np.concatenate(V)
-        lo = P[:, :2].min(0)
-        ij = np.floor((P[:, :2] - lo) / 0.01).astype(int)
-        grid = np.zeros(ij.max(0) + 1, np.uint8); grid[ij[:, 0], ij[:, 1]] = 1
-        n, lab = cv2.connectedComponents(grid, connectivity=8)
-        idx = lab[ij[:, 0], ij[:, 1]]
+        if boxes:
+            if T0 is None:
+                raise RuntimeError("the boxes' view (frames[0]) has no table frame or no depth")
+            Pc = (P - T0[:3, 3]) @ T0[:3, :3]
+            uv = (Pc[:, :2] / Pc[:, 2:]) * [K0[0, 0], K0[1, 1]] + [K0[0, 2], K0[1, 2]]
+            area = np.full(len(P), np.inf)
+            idx = np.zeros(len(P), int)
+            for b, (_, (x0, y0, x1, y1)) in enumerate(boxes):
+                inside = (uv[:, 0] >= x0) & (uv[:, 0] <= x1) & (uv[:, 1] >= y0) & (uv[:, 1] <= y1)
+                smaller = inside & ((x1 - x0) * (y1 - y0) < area)
+                idx[smaller], area[smaller] = b + 1, (x1 - x0) * (y1 - y0)
+            groups = [(boxes[b - 1][0], np.flatnonzero(idx == b)) for b in range(1, len(boxes) + 1)]
+            groups = [(name, g[_biggest_piece(P[g])]) for name, g in groups if len(g)]
+        else:
+            lo = P[:, :2].min(0)
+            ij = np.floor((P[:, :2] - lo) / 0.01).astype(int)
+            grid = np.zeros(ij.max(0) + 1, np.uint8); grid[ij[:, 0], ij[:, 1]] = 1
+            n, lab = cv2.connectedComponents(grid, connectivity=8)
+            idx = lab[ij[:, 0], ij[:, 1]]
+            groups = [("object", np.flatnonzero(idx == k)) for k in range(1, n)]
         objs = []
-        for k in range(1, n):
-            m = idx == k
-            if m.sum() < 100:
+        for name, g in groups:
+            if len(g) < 100:
                 continue
-            geom, T, rms = fit_proxy(P[m])
-            Q = (P[m] - T[:3, 3]) @ T[:3, :3]
-            mu, rgb, scale, alpha = _gaussians(Q, C[m], V[m], len(frames))
-            objs.append(GaussianObject(f"g{len(objs)}", mu, rgb, scale, alpha, geom, T, fit_rms=rms))
+            geom, T, rms = fit_proxy(P[g], views)
+            Q = (P[g] - T[:3, 3]) @ T[:3, :3]
+            mu, rgb, scale, alpha = _gaussians(Q, C[g], V[g], len(frames))
+            objs.append(GaussianObject(f"g{len(objs)}", mu, rgb, scale, alpha, geom, T, label=name, fit_rms=rms))
         return cls(objs)
 
     def save(self, path: Path) -> None:
@@ -241,10 +335,56 @@ class SceneModel:
             o.mass_range, o.friction_range = tuple(ph["mass"]), tuple(ph["friction"])
 
 
+def _biggest_piece(P: np.ndarray, cell: float = 0.01) -> np.ndarray:
+    """Mask of the biggest 26-connected piece of points P on a cell grid."""
+    key = np.floor(P / cell).astype(np.int64)
+    vox, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    lookup = {tuple(v): i for i, v in enumerate(vox)}
+    lab = np.full(len(vox), -1)
+    nb = [np.array(d) for d in np.ndindex(3, 3, 3)]
+    n = 0
+    for s0 in range(len(vox)):
+        if lab[s0] >= 0:
+            continue
+        lab[s0], stack = n, [s0]
+        while stack:
+            i = stack.pop()
+            for d in nb:
+                j = lookup.get(tuple(vox[i] + d - 1))
+                if j is not None and lab[j] < 0:
+                    lab[j] = n; stack.append(j)
+        n += 1
+    sizes = np.bincount(lab[inv], minlength=n)
+    return lab[inv] == sizes.argmax()
+
+
+def vlm_boxes(frame: dict, timeout: float = 60.0) -> list:
+    """The VLM's separate objects on the table top in one colour image -> [(name, (x0, y0, x1, y1) pixels)]
+    (Qwen-VL grounding: coordinates 0-1000 of the image)."""
+    from .. import llm
+    img = frame["bgr"]
+    ok, jpg = cv2.imencode(".jpg", img)
+    schema = {"type": "object", "properties": {"objects": {"type": "array", "items": {
+        "type": "object", "properties": {"name": {"type": "string", "maxLength": 40},
+                                         "bbox_2d": {"type": "array", "items": {"type": "integer"},
+                                                     "minItems": 4, "maxItems": 4}},
+        "required": ["name", "bbox_2d"]}}}, "required": ["objects"]}
+    ans, _, _ = llm.chat_json("List every separate object standing or lying on the table top (not the table, not "
+                              "things beside or behind it). For each give a short name and its bounding box "
+                              "bbox_2d = [x1, y1, x2, y2] in the image, coordinates scaled 0-1000.", schema,
+                              max_tokens=1200, timeout=timeout, image_jpg=jpg.tobytes())
+    H, W = img.shape[:2]
+    return [(o["name"].strip().lower(), (o["bbox_2d"][0] * W / 1000, o["bbox_2d"][1] * H / 1000,
+                                         o["bbox_2d"][2] * W / 1000, o["bbox_2d"][3] * H / 1000))
+            for o in ans["objects"]]
+
+
 def _points_with_colour(dc: DepthClusterPerception, f: dict, stride: int):
     """Every valid depth pixel (see DepthClusterPerception.points), with its colour, above the table in W."""
     depth, K = f["depth"], np.asarray(f["K"], float)
     v, u = np.nonzero(depth > 0)
+    stride = stride or max(1, -(-len(v) // MAX_PTS))
     v, u = v[::stride], u[::stride]
     z = depth[v, u]
     Pc = np.column_stack([(u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z])
@@ -261,38 +401,49 @@ class ModelTree:
     """Nearest-neighbour search over one object's Gaussian centres. The model is fixed in its own frame, so the
     tree is built once and the observed points are moved into the object frame per query."""
 
-    def __init__(self, mu: np.ndarray):
+    def __init__(self, mu: np.ndarray, rgb: np.ndarray | None = None):
         self.mu = np.ascontiguousarray(mu, np.float32)
-        self.index = cv2.flann_Index(self.mu, {"algorithm": 1, "trees": 4})
+        self.index = cv2.flann_Index(self.mu, {"algorithm": 1, "trees": 1})     # one tree: ~3x faster than 4
+        self.cindex = None if rgb is None else cv2.flann_Index(
+            np.ascontiguousarray(np.hstack([self.mu, W_RGB * np.asarray(rgb, np.float32)]), np.float32),
+            {"algorithm": 1, "trees": 1})
         j, _ = self.index.knnSearch(self.mu, 12, params={"checks": 64})   # outward normals: local plane, away
         N = self.mu[j] - self.mu[j].mean(1, keepdims=True)                 # from the centre (round, convex-ish)
         n = np.linalg.svd(N.astype(float))[2][:, 2]
         self.normal = n * np.sign((n * self.mu).sum(1, keepdims=True) + 1e-12)
 
-    def nearest(self, Q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        j, d2 = self.index.knnSearch(np.ascontiguousarray(Q, np.float32), 1, params={"checks": 64})
+    def nearest(self, Q: np.ndarray, Qc: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Nearest model point to each Q (object frame) in position and, with the model's and Q's colours, colour
+        (W_RGB m per colour unit) -> (index, the combined distance)."""
+        if self.cindex is not None and Qc is not None:
+            index, F = self.cindex, np.hstack([Q, W_RGB * Qc])
+        else:
+            index, F = self.index, Q
+        j, d2 = index.knnSearch(np.ascontiguousarray(F, np.float32), 1, params={"checks": 32})
         return j.ravel(), np.sqrt(np.maximum(d2.ravel(), 0))
 
 
-def icp(model: ModelTree, obs: np.ndarray, T0: np.ndarray, it: int = ICP_IT) -> tuple[np.ndarray, float]:
+def icp(model: ModelTree, obs: np.ndarray, T0: np.ndarray, it: int = ICP_IT,
+        obs_rgb: np.ndarray | None = None) -> tuple[np.ndarray, float]:
     """Pose T (object -> W) moving the model's centres onto the observed points (W): each observed point is paired
-    with its nearest model point (a partial view matches part of the model), pairs beyond 2.5x the median distance
-    are dropped, Kabsch. -> (T, RMS of the kept pairs)."""
+    with its nearest model point in position and colour (a partial view matches part of the model; colour keeps a
+    thin or symmetric object from sliding along a surface of another colour), pairs beyond 2.5x the median distance
+    are dropped, Kabsch. -> (T, geometric RMS of the kept pairs)."""
     T = T0.copy()
     rms = np.inf
     for _ in range(it):
         Ql = (obs - T[:3, 3]) @ T[:3, :3]                        # observed points in the object frame
-        j, d = model.nearest(Ql)
+        j, d = model.nearest(Ql, obs_rgb)
         keep = d <= max(2.5 * np.median(d), 0.003)
         A, B = model.mu[j[keep]].astype(float) @ T[:3, :3].T + T[:3, 3], obs[keep]
-        rms = float(np.sqrt(np.mean(d[keep] ** 2)))
+        rms = float(np.sqrt(np.mean(((A - B) ** 2).sum(1))))
         ca, cb = A.mean(0), B.mean(0)
         U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
         Dg = np.diag([1, 1, np.sign(np.linalg.det(Vt.T @ U.T))])
         dR = Vt.T @ Dg @ U.T
         dT = np.eye(4); dT[:3, :3] = dR; dT[:3, 3] = cb - dR @ ca
         T = dT @ T
-        if np.linalg.norm(dT[:3, 3]) < 1e-4 and abs(np.trace(dR) - 3) < 1e-7:
+        if np.linalg.norm(dT[:3, 3]) < 2e-4 and abs(np.trace(dR) - 3) < 1e-6:      # 0.2 mm, ~0.06 deg
             break
     return T, rms
 
@@ -310,8 +461,12 @@ def coverage(model: ModelTree, T: np.ndarray, obs: np.ndarray, cam: np.ndarray, 
     return float(np.mean(D < r * r))
 
 
-def _sub(P: np.ndarray, n: int, rng) -> np.ndarray:
-    return P if len(P) <= n else P[rng.choice(len(P), n, replace=False)]
+def _sub(n: int, *A):
+    """The same ~n evenly spaced rows of each array in A (all of them if there are fewer)."""
+    if len(A[0]) <= n:
+        return A
+    i = np.linspace(0, len(A[0]) - 1, n).astype(int)
+    return tuple(a[i] for a in A)
 
 
 class GaussianPerception:
@@ -323,9 +478,11 @@ class GaussianPerception:
         self.filters: dict[str, CVFilter] = {}
         self.R: dict[str, np.ndarray] = {}
         self.rms: dict[str, float] = {}
+        self.last = {k: o.T_rest.copy() for k, o in model.objects.items()}   # last known pose: the rest pose first
         self.last_depth_t = None
-        self.rng = np.random.default_rng(0)
-        self.reg = {k: ModelTree(o.mu) for k, o in model.objects.items()}
+        self.search_i = 0
+        self.pool = ThreadPoolExecutor(8)                        # tracked objects register in parallel
+        self.reg = {k: ModelTree(o.mu, o.rgb) for k, o in model.objects.items()}
 
     @property
     def support(self):
@@ -342,35 +499,66 @@ class GaussianPerception:
         t_d = t - (dt or 0.0)
         if self.T_WC is not None and depth is not None and t_d != self.last_depth_t:
             self.last_depth_t = t_d
-            self._track(self.dc.points(depth, np.asarray(frame["K"], float)), t_d)
+            self._track(*_points_with_colour(self.dc, frame, None), t_d)
         return self.belief(t)
 
     def _accept(self, k, T, rms, t):
         f = self.filters.setdefault(k, CVFilter())
         f.r_pos = max(rms, NOISE_MIN)
         f.update(T[:3, 3], T[:3, :3], t)
-        self.R[k], self.rms[k] = T[:3, :3], rms
+        self.R[k], self.rms[k], self.last[k] = T[:3, :3], rms, T
 
-    def _track(self, P: np.ndarray, t: float) -> None:
+    def _fit(self, k, P, C, T0, gate, surface=True):
+        """ICP of object k from T0 on the observed points near it -> (T, rms) or None. surface: the points within
+        gate of the model's surface at T0 (the points this object can explain; a ball around its centre also takes
+        its neighbours' points when objects touch, and they pull it off, 11/27 night); else within its radius."""
+        near = np.linalg.norm(P - T0[:3, 3], axis=1) < self.model.objects[k].radius + gate
+        if surface and near.any():
+            _, d = self.reg[k].nearest((P[near] - T0[:3, 3]) @ T0[:3, :3])
+            near[near] = d < gate
+        if near.sum() < 20:
+            return None
+        Ps, Cs = _sub(OBS_MAX, P[near], C[near])
+        return icp(self.reg[k], Ps, T0, obs_rgb=Cs)
+
+    def _track(self, P: np.ndarray, C: np.ndarray, t: float) -> None:
         free = np.ones(len(P), bool)
+        cam = self.T_WC[:3, 3]
+
+        def claim(k, T):                                         # the points this object explains (near its surface)
+            near = free & (np.linalg.norm(P - T[:3, 3], axis=1) < self.model.objects[k].radius + 0.01)
+            _, d = self.reg[k].nearest((P[near] - T[:3, 3]) @ T[:3, :3])
+            free[np.flatnonzero(near)[d < 0.01]] = False
+
         live = [k for k, f in self.filters.items() if f.t is not None and t - f.t <= LOST_S]
-        for k in live:                                           # tracked: register at the predicted pose
-            o = self.model.objects[k]
-            x, _ = self.filters[k].predict_to(t)
-            near = free & (np.linalg.norm(P - x[:3], axis=1) < o.radius + 0.015)
-            if near.sum() < 20:
-                continue
-            T0 = np.eye(4); T0[:3, :3] = self.R[k]; T0[:3, 3] = x[:3]
-            T, rms = icp(self.reg[k], _sub(P[near], OBS_MAX, self.rng), T0)
-            if rms < ACCEPT:
-                self._accept(k, T, rms, t)
-                free &= np.linalg.norm(P - T[:3, 3], axis=1) >= o.radius + 0.01
-        idle = [k for k in self.model.objects if k not in live]
+
+        def track(k):                                            # tracked: register at the predicted pose (each
+            x, _ = self.filters[k].predict_to(t)                 # takes only points near its own surface, so the
+            T0 = np.eye(4); T0[:3, :3] = self.R[k]; T0[:3, 3] = x[:3]   # tracked objects are independent)
+            return self._fit(k, P, C, T0, 0.02)
+        kept = []
+        for k, r in zip(live, self.pool.map(track, live)):
+            if r is not None and r[1] < ACCEPT:
+                self._accept(k, *r, t)
+                kept.append((k, r[0]))
+        idle = [k for k in self.model.objects if k not in dict(kept)]
+        if not idle:
+            return
+        for k, T in kept:                                        # what the tracked explain is not for the lost
+            claim(k, T)
+        for k in list(idle):                                     # not tracked: first where it was last seen
+            r = self._fit(k, P[free], C[free], self.last[k], 0.02)
+            if r is not None and r[1] < ACCEPT and coverage(self.reg[k], r[0], P[free], cam) >= COVER_MIN:
+                self._accept(k, *r, t)
+                claim(k, r[0])
+                idle.remove(k)
         if not idle or free.sum() < 25:
             return
-        for c, _ in self.dc.clusters(P[free]):                   # untracked clusters -> the best-fitting idle model
-            Q = P[free][np.linalg.norm(P[free][:, :2] - c[:2], axis=1) < 0.15]
-            Qs = _sub(Q, OBS_MAX, self.rng)
+        self.search_i += 1                                       # the table-wide search: one lost object per frame
+        idle = [idle[self.search_i % len(idle)]]
+        for c, _ in self.dc.clusters(P[free]):                   # then: untracked clusters -> the best idle model
+            m = np.linalg.norm(P[free][:, :2] - c[:2], axis=1) < 0.15
+            Q, QC = P[free][m], C[free][m]
             best = None
             for k in idle:
                 o = self.model.objects[k]
@@ -378,13 +566,10 @@ class GaussianPerception:
                     T0 = o.T_rest.copy()
                     T0[:3, :3] = _rz(yaw) @ o.T_rest[:3, :3]
                     T0[:2, 3] = c[:2]
-                    near = np.linalg.norm(Qs - T0[:3, 3], axis=1) < o.radius + 0.01
-                    if near.sum() < 20:
-                        continue
-                    T, rms = icp(self.reg[k], Qs[near], T0)
-                    if rms < ACCEPT and coverage(self.reg[k], T, Q, self.T_WC[:3, 3]) >= COVER_MIN and \
-                            (best is None or rms < best[2]):
-                        best = (k, T, rms)
+                    r = self._fit(k, Q, QC, T0, 0.01, surface=False)
+                    if r is not None and r[1] < ACCEPT and coverage(self.reg[k], r[0], Q, cam) >= COVER_MIN and \
+                            (best is None or r[1] < best[2]):
+                        best = (k, *r)
             if best is not None:
                 self._accept(*best, t)
                 idle.remove(best[0])

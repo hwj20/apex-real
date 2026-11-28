@@ -97,11 +97,17 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
    - It then asks for `max_contact_speed ≤ 0.1 m/s` on the ball. No static barrier can meet that against a 0.35 m/s ball. Stage II finds nothing feasible and falls back to the Stage I candidate, recorded in stage2.json. The descriptors (Eq. 4) carry no contact speed, so the model cannot see that no candidate satisfies its constraint.
 
 10. **`gaussian` v1 deviates from plan §4.3** (`perception/gaussian.py`), all for want of a GPU or for the rollouts:
-    - no trained 3DGS: the model's Gaussians are fused 5 mm voxels from the multi-view depth (centre, spread, colour, how many views saw it). v1 uses only the centres, so for v1 nothing is lost; v2's render residual needs real training.
-    - the online mask is geometric (points above the table, gated by each object's predicted pose), not a 2D segmenter.
+    - no trained 3DGS: the model's Gaussians are fused 5 mm voxels from the multi-view depth (centre, spread, colour, how many views saw it). v1.1 uses the centres and colours; v2's render residual needs real training.
+    - the online mask is geometric (points within 2 cm of each object's surface at its predicted pose), not a 2D segmenter. Offline, objects are split by the VLM's boxes (one Qwen call), not a segmentation network.
     - the collision proxy is the primitive (sphere, box, upright or lying cylinder) that best fits the Gaussians, not a convex decomposition, because the rollouts' rolling contact is defined for round primitives.
     - angular velocity is not filtered; rotation comes from ICP, and the rollouts derive spin from v for rolling shapes.
     - synthetic results (ray-cast D415-like depth, noise σ = 2–4 mm at 1 m): model sizes within 1 mm (2 mm noise); a rolling jar tracked to 0.7–1.4 mm, v within 0.02 m/s; 46 ms per update (22 Hz, target ≥ 15).
+12. **First real table (11/27 night, v1 → v1.1)**: the robot's head camera on the cluttered round table by the Voron (12 objects: bottles, a figurine, a mesh cup, a spool, boxes, printed parts), 60 frames, no corner tags yet, so W came from a RANSAC fit of the table plane (`scripts/gaussian_real_plane.py`). What v1 got wrong on real data, and the fix of each:
+    - touching objects merge into one cluster (a 36 cm "cylinder" of bottles, figurine, cup and spool): objects are now split by the VLM's boxes (Qwen3-VL grounding, 4 s, 12 objects with names), each box's points kept to their biggest 3D-connected piece.
+    - from one side, the least-squares primitive swells into the unseen space behind the visible face (a 16 m sphere through a flat part): the fit now also penalises surface that sits where a camera saw through (free space).
+    - a ball around the predicted centre takes touching neighbours' points, which pull the fit off (the figurine at its own rest pose: 39 mm rms): ICP now takes only the points within 2 cm of the model's surface, pairs by position and colour, and an object claims only the points near its surface.
+    - result, 50 frames of the resting table: all 12 tracked in every frame; pose jitter (std) 0.4–4.6 mm for 11 of them (spool 0.5, boxes 0.5–0.6, cup 0.8, figurine 1.7); a 5 mm thin black part 11.8 mm (the D415 sees thin black surfaces badly). Update 60 ms with 3 objects (17 Hz, 28 ms of it is reading the points), 112 ms with 12.
+    - still open: Qwen missed the flat white parts on the table (no box, no model); thin black objects; only one viewpoint (the proxies' unseen sides are guesses) until the tags are up and the head can look from several base poses.
 11. **The D415 depth, registered to the 1280×720 colour, is a dot grid**: forward projection of 848×480 depth fills about a third of the colour pixels (real recording 11/27). A strided pixel grid aliases with it, so the depth backends now take every valid pixel. Random depth noise on the floor at 1.5 m: σ ≈ 3.2 mm pixel to pixel.
 
 ## Fixed on 11/27 (affect earlier numbers)

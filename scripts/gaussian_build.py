@@ -5,6 +5,8 @@
     PYTHONPATH=~/Documents/personal/pglpa $PY scripts/gaussian_build.py
     # live, turning the head through poses (pan,tilt in degrees; the head moves: someone present):
     ... scripts/gaussian_build.py --heads "-20,35;0,35;20,35"
+    # a cluttered table (objects touch): the VLM's boxes split them, and name them
+    ... scripts/gaussian_build.py --boxes
     # from a Pi recording of the resting scene (every 10th depth frame):
     ... scripts/gaussian_build.py --rec ~/pglpa_trials/scan_1128/d415
 
@@ -19,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pglpa import d415, scene_config                              # noqa: E402
-from pglpa.perception.gaussian import SceneModel                  # noqa: E402
+from pglpa.perception.gaussian import SceneModel, vlm_boxes       # noqa: E402
 
 OUT = Path.home() / "pglpa_trials" / "scene_model"
 
@@ -47,7 +49,9 @@ def main():
     ap.add_argument("--rec", type=Path, help="a Pi recording's d415 directory instead of live frames")
     ap.add_argument("--every", type=int, default=10)
     ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--label", action="store_true", help="name objects with the VLM (needs the 8000 tunnel)")
+    ap.add_argument("--label", action="store_true", help="name objects from crops with the VLM (needs the 8000 tunnel)")
+    ap.add_argument("--boxes", action="store_true", help="objects from the VLM's boxes in the first view (a cluttered "
+                    "table: touching objects); names come with them")
     ap.add_argument("--out", type=Path, default=OUT)
     a = ap.parse_args()
     if a.rec:
@@ -56,8 +60,16 @@ def main():
     else:
         frames = live_frames(a.heads, a.width)
     print(len(frames), "views")
-    model = SceneModel.build(frames, scene_config.TABLE)
-    if a.label:
+    boxes = vlm_boxes(frames[0]) if a.boxes else None
+    if boxes:
+        print("VLM:", [b[0] for b in boxes])
+    model = SceneModel.build(frames, scene_config.TABLE, boxes=boxes)
+    if boxes:
+        from pglpa import llm
+        for o in model.objects.values():
+            ph = llm.physics_ranges(o.label)
+            o.mass_range, o.friction_range = tuple(ph["mass"]), tuple(ph["friction"])
+    elif a.label:
         from pglpa.perception.apriltag import AprilTagPerception
         tp = AprilTagPerception({}, scene_config.TABLE)
         tp.update({**frames[0], "t": 0.0})
