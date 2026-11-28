@@ -25,7 +25,9 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | `pglpa/gt.py` | E1 ground truth from the overhead camera: same table frame, raw tag positions at 60 Hz, events defined exactly as in the simulator |
 | `pglpa/e1.py` | E1: replay → predictions at 0.3/0.6/1.0 s after entry → Table III metrics and LaTeX row |
 | `pglpa/d415.py` | reads the Pi's raw recordings (colour 30 Hz JPEG and raw depth 10 Hz PNG, each with its own exposure time) |
+| `pglpa/baselines.py` | VLM-direct: Qwen3-VL sees the head image and the skill list and answers with a skill call; its pixel is cast onto the table |
 | `pglpa/trial_log.py` | one directory per trial (plan §7) |
+| `scripts/tables.py` | Tables II and IV as LaTeX rows, read straight from the trial directories |
 | `pglpa/scene_config.py` | table tag map and object tags: **values to measure** |
 | Pi: `xlerobot_api/record.py` | `POST /record/start {name, seconds}`, `/record/stop`, `GET /record`; writes to the Pi's `~/pglpa_rec/<name>/` |
 
@@ -92,4 +94,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`depth_cluster` and `gaussian` backends; VLM-direct baseline; the ground-truth camera's exposure lag (`gt.GT_LAG`); result aggregation for Tables II and IV; ramp CAD.
+`depth_cluster` and `gaussian` backends; the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.

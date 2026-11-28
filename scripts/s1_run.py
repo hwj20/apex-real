@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
+from pglpa import baselines, exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception             # noqa: E402
 from pglpa.sim import rollout                                        # noqa: E402
 from pglpa.timing import now                                         # noqa: E402
@@ -39,7 +39,10 @@ def main():
     ap.add_argument("--speed", choices=("short", "mid", "long"), required=True)
     ap.add_argument("--rep", type=int, required=True)
     ap.add_argument("--method", default="pglpa_stage1",
-                    choices=("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc"))
+                    choices=("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct"))
+    ap.add_argument("--no-trigger", action="store_true", help="E3: roll out every tick")
+    ap.add_argument("--n", type=int, default=stage1.N_SAMPLES, help="E3: rollout samples (1 = no uncertainty)")
+    ap.add_argument("--no-reflex", action="store_true", help="E3: always wait for the language model")
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--arm", action="store_true", help="move the arm (only with someone watching)")
@@ -48,7 +51,8 @@ def main():
     r = client.XLeRobot()
     per = AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
     trial = Trial(None, scenario="S1", object=a.object, speed=a.speed, rep=a.rep, method=a.method, backend="apriltag",
-                  arm=a.arm, setup=scene_config.describe())
+                  arm=a.arm, variant={"graph_trigger": not a.no_trigger, "n": a.n, "reflex": not a.no_reflex},
+                  setup=scene_config.describe())
     state0 = r.state()
     pipe, robot, ex, acted, latest = None, None, None, None, {"b": None, "seen": None}
     timing = []
@@ -82,21 +86,31 @@ def main():
             continue
         if robot is None:
             robot = X.robot_pose(per.T_WC, tuple(f["head"]), state0)
-            pipe = pipeline.PGLPA(robot, method=a.method)
+            pipe = pipeline.PGLPA(robot, method=a.method if a.method.startswith("pglpa") or a.method == "llm_graph"
+                                  else "pglpa_stage1", n_samples=a.n, reflex=not a.no_reflex,
+                                  graph_trigger=not a.no_trigger)
             trial.meta["T_W_body"] = robot.T_W_body.tolist(); trial.write("meta.json", trial.meta)
         trial.append("beliefs.jsonl", b)
         latest["b"] = b
         if acted is not None:
             continue
-        res = pipeline.reactive_ttc(b, robot) if a.method == "reactive_ttc" else pipe.step(b)
+        if a.method == "reactive_ttc":
+            res = pipeline.reactive_ttc(b, robot)
+        elif a.method == "vlm_direct":
+            res = baselines.vlm_direct(f, per.T_WC, robot, b)
+        else:
+            res = pipe.step(b)
+        if res.stage2_record is not None:
+            trial.append("stage2.jsonl", {"stamp": b.stamp, **res.stage2_record})
         timing.extend(res.timing)
+        trial.append("calls.jsonl", {"stamp": b.stamp, **(pipe.calls if pipe else {})})
         trial.append("graph.jsonl", {"stamp": b.stamp, "r_t": res.sub.r_t if res.sub else None,
                                      "edges": to_jsonable(res.sub.edges if res.sub else []),
                                      "decision": to_jsonable(res.decision)})
         if res.screen is not None:
             trial.append("stage1.jsonl", {"stamp": b.stamp, **screen_record(res.screen)})
         if res.llm_record is not None:
-            trial.write("llm.json", {**res.llm_record, "decision": to_jsonable(res.decision)})
+            trial.append("llm.jsonl", {**res.llm_record, "decision": to_jsonable(res.decision)})
         if res.action is not None:
             acted = {"stamp": b.stamp, "t": now(), "action": to_jsonable(res.action),
                      "decision": to_jsonable(res.decision), "frame_age": now() - b.stamp}

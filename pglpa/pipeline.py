@@ -35,8 +35,10 @@ class StepResult:
 
 class PGLPA:
     def __init__(self, robot: skills.RobotPose, method: str = "pglpa_full", n_samples: int = stage1.N_SAMPLES,
-                 use_llm_weights: bool = True, reflex: bool = True):
-        self.robot, self.method, self.n, self.reflex = robot, method, n_samples, reflex
+                 use_llm_weights: bool = True, reflex: bool = True, graph_trigger: bool = True):
+        """E3 ablations (plan §6): graph_trigger=False rolls out every tick (every tracked object dynamic);
+        n_samples=1 is the single-sample rollout; reflex=False always waits for the language model."""
+        self.robot, self.method, self.n, self.reflex, self.trigger = robot, method, n_samples, reflex, graph_trigger
         self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
         self.calls = {"sim": 0, "llm": 0}
 
@@ -44,7 +46,9 @@ class PGLPA:
         T = StageTimer()
         with T("graph"):
             sub = graph.risk_graph(belief, self.weights)
-        if not sub.triggered:
+        if not self.trigger:                          # no trigger: everything is simulated, every tick
+            sub = graph.Subgraph(sub.edges, sub.r_t, [o.id for o in belief.objects])
+        elif not sub.triggered:
             return StepResult(Decision(False, "graph: nothing risky", None, path="dismiss_graph"), None, sub,
                               timing=T.records)
         with T("stage1"):
