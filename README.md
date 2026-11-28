@@ -78,7 +78,7 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | arm | not measured (needs supervision) | | 0.5–1.5 s |
 
 Full channel before the arm: about 1.6 s median, 2.3 s at p90. The graph fires at τ ≈ 4 s for w = 0.8, so roughly 0.7–1.4 s is left for the arm.
-Stage I's time is physics: about 240k MuJoCo steps across 10 threads. Fewer samples, fewer candidates, or more cores would fix it; the authors decide.
+Stage I's time is physics: about 240k MuJoCo steps across 10 threads. Fewer samples, fewer candidates, or more cores would fix it; the authors decide. Stopping each sample once its outcome is decided (fallen, or at rest with the arm still) gave nothing (0.43 s both ways, identical results, 11/27): 90% of the steps are the candidates', which must run to about τ anyway. One step costs about 6 µs per thread, so the cost is N × candidates × τ.
 
 On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recording takes 12 s to copy.
 
