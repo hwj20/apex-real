@@ -1,0 +1,74 @@
+# PGLPA × XLeRobot experiment code
+
+Code for the RSS 2027 real-robot experiments: hypotheses H1–H3, Tables II–IV. The Pi only captures images and drives the servos; everything else runs on the workstation.
+
+```
+PY=~/Documents/personal/lerobot-venv/bin/python
+export PYTHONPATH=~/Documents/personal/pglpa
+$PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
+```
+
+## Modules (plan §3)
+
+| module | what |
+|---|---|
+| `pglpa/types.py` | ObjectBelief, SceneBelief, SupportSurface, OutcomeDescriptor, Decision, Action, predicate vocabulary |
+| `pglpa/perception/apriltag.py` | oracle backend. Table frame W from the corner tags (tape-measured map in `scene_config.TABLE`); camera pose from one PnP over all corner tags; a tag on an object's top is cast onto its height plane; constant-velocity Kalman filter per object |
+| `pglpa/graph.py` | risk graph: ρ = w·exp(−τ/τ0)·1[d_min<d0], top-k, trigger r_t > θ |
+| `pglpa/sim/rollout.py` | MuJoCo batched rollouts; per-sample pose, twist, mass and friction; events (fall, contact) |
+| `pglpa/stage1.py` | do-nothing p_null and τ, then the skill grid on the same samples → OutcomeDescriptor |
+| `pglpa/skills.py` | BLOCK and PUSH: geometry, sim bodies, arm goals, IK feasibility (the Pi's own kinematics) |
+| `pglpa/llm.py` | arbitration (vLLM JSON schema, fixed predicate vocabulary); cached vulnerability w and physics ranges per label |
+| `pglpa/pipeline.py` | Alg. 1: graph → Stage I → reflex if the margin < LLM latency → LLM → action. Methods: pglpa_full (Stage II pending), pglpa_stage1, llm_graph, reactive_ttc |
+| `pglpa/exec.py` | robot pose in W (head camera pose × head kinematics); Executor sends the arm goals and re-checks every perception tick |
+| `pglpa/e1.py` | E1: replay → predictions at 0.3/0.6/1.0 s after entry → Table III metrics and LaTeX row |
+| `pglpa/d415.py` | reads the Pi's raw recordings (colour 30 Hz JPEG and raw depth 10 Hz PNG, each with its own exposure time) |
+| `pglpa/trial_log.py` | one directory per trial (plan §7) |
+| `pglpa/scene_config.py` | table tag map and object tags: **values to measure** |
+| Pi: `xlerobot_api/record.py` | `POST /record/start {name, seconds}`, `/record/stop`, `GET /record`; writes to the Pi's `~/pglpa_rec/<name>/` |
+
+## Run order
+
+1. **Setup** (needs the user): print `print/pglpa_tags.pdf`. Put corner tags 0–3 on the table corners. Tape-measure their centres into `scene_config.TABLE.corners_W`. Put object tags flat on top of the objects and measure the objects into `scene_config.OBJECTS`.
+2. **M1 latency**: `$PY scripts/m1_latency.py`. Add `--arm` only with someone watching.
+3. **E1**: one launch per call, robot still. The recording is copied back automatically:
+   `$PY scripts/e1_record.py --object "wooden block" --speed mid --rep 1 --gt <video idx>`
+   Label `outcome.json` per trial (format: `{"event": "fall"|"contact:<id>"|"none", "t": workstation time, "pos": [x, y]}`), then:
+   `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*`
+4. **S1 / M3**: dry by default (decisions only, nothing moves):
+   `$PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1`
+   Add `--arm` only with someone watching.
+
+## M1 measurements (11/27, 2.4 GHz Wi-Fi)
+
+| stage | median | p90 | budget |
+|---|---|---|---|
+| frame request (640 px) | 0.24 s | 0.30 s | — |
+| frame age on arrival | 0.23 s | 0.26 s | — |
+| frame request (1280 px) | 0.38 s | — | — |
+| AprilTag perception | 1.4 ms | 1.9 ms | 0.1 s (with graph) |
+| risk graph | 0.2 ms | 0.3 ms | |
+| Stage I (16 samples × 3 candidates) | 0.23 s | 0.28 s | 0.3 s |
+| LLM arbitration (qwen3-vl-8b FP8) | 0.47 s | 1.17 s | 1–2 s |
+| arm | not measured (needs supervision) | | 0.5–1.5 s |
+
+On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recording takes 12 s to copy.
+
+## Findings to report (plan §9)
+
+1. **Live frame latency.** Over Wi-Fi a live frame is 0.23–0.36 s old when it arrives, at about 3–4 Hz. That misses both the perception budget and the ≥ 15 Hz tracking target. E1 avoids this by recording on the Pi; live S1 does not. Fixes: Ethernet, 5 GHz Wi-Fi (planned 11/28), or tag detection on the Pi, which breaks the "Pi only captures" constraint.
+2. **D415 depth runs at 10 Hz, not the configured 15** (v4l2 Z16 848×480 on the Pi).
+3. **BLOCK geometry.** The SO-101 arm, lowered to a target point, lies along the line from its shoulder to that point; it cannot be turned across a path. If the robot faces the oncoming object, the arm meets the path at about 45° and deflects the ball off the table (p_harm ≈ 0.5). If the robot stands at the side edge, the arm crosses the path and blocks it (p_harm 0.00–0.06 for paths within reach). Horizontal reach with a level hand is about 0.33 m from the shoulder, so in S1 the robot stands beside the path, close to it.
+4. **A sliding block stops quickly.** At μ ≈ 0.3 a wooden block sliding at 1 m/s stops after 17 cm. To slide 0.8 m it needs about 2.2 m/s. The ramp speeds have to be set per object (sliders vs rollers).
+5. **Object labels.** The LLM rates a tennis ball, can or plastic knife falling as harmless (w ≤ 0.2), so the risk graph will not trigger on them in S1. Use a glass of water, an egg or a wooden block (w 0.8–0.9), or keep the benign ones for S3.
+6. **The workstation has no GPU.** The `gaussian` backend has to run on styx, or the workstation needs a GPU.
+
+## Fixed on 11/27 (affect earlier numbers)
+
+- `sim/rollout.py`: after per-sample masses are set, `mj_setConst` must be called. Without it the solver kept the inverse weights of the compiled default-density body; a 20 g block slid 4× too far and bounced.
+- `sim/rollout.py`: object geoms now have priority 1, the paddle 2. Before, MuJoCo took the larger friction of the two geoms in contact, so with the table's 0.5 any sampled object friction below 0.5 had no effect.
+- AprilTag: subpixel corners. Without them single-tag range was 3–5% off.
+
+## Not written yet
+
+`depth_cluster` and `gaussian` backends; Stage II (CEM); VLM-direct baseline; GT-camera labelling tool (no camera yet); result aggregation for Tables II and IV; ramp CAD.
