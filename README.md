@@ -22,6 +22,7 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 | `pglpa/llm.py` | arbitration (vLLM JSON schema, fixed predicate vocabulary); cached vulnerability w and physics ranges per label |
 | `pglpa/pipeline.py` | Alg. 1: graph → Stage I → reflex if the margin < LLM latency → LLM → action. Methods: pglpa_full (Stage II pending), pglpa_stage1, llm_graph, reactive_ttc |
 | `pglpa/exec.py` | robot pose in W (head camera pose × head kinematics); Executor sends the arm goals and re-checks every perception tick |
+| `pglpa/gt.py` | E1 ground truth from the overhead camera: same table frame, raw tag positions at 60 Hz, events defined exactly as in the simulator |
 | `pglpa/e1.py` | E1: replay → predictions at 0.3/0.6/1.0 s after entry → Table III metrics and LaTeX row |
 | `pglpa/d415.py` | reads the Pi's raw recordings (colour 30 Hz JPEG and raw depth 10 Hz PNG, each with its own exposure time) |
 | `pglpa/trial_log.py` | one directory per trial (plan §7) |
@@ -34,7 +35,11 @@ $PY -m pytest -q tests/          # 6 key tests, ~2 s, no robot
 2. **M1 latency**: `$PY scripts/m1_latency.py`. Add `--arm` only with someone watching.
 3. **E1**: one launch per call, robot still. The recording is copied back automatically:
    `$PY scripts/e1_record.py --object "wooden block" --speed mid --rep 1 --gt <video idx>`
-   Label `outcome.json` per trial (format: `{"event": "fall"|"contact:<id>"|"none", "t": workstation time, "pos": [x, y]}`), then:
+   The overhead ground-truth camera needs its intrinsics once. Print `print/charuco_gt_calib.pdf` at 100%, then:
+   `$PY scripts/calib_cam.py --dev <video idx>`
+   Label each trial from its overhead frames. This writes `outcome.json` and `outcome.png`:
+   `$PY scripts/e1_label.py ~/pglpa_trials/trial_*`
+   Then run the replay and evaluation:
    `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*`
 4. **S1 / M3**: dry by default (decisions only, nothing moves):
    `$PY scripts/s1_run.py --object "wooden block" --speed mid --rep 1`
@@ -79,4 +84,4 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`depth_cluster` and `gaussian` backends; VLM-direct baseline; GT-camera labelling tool (no camera yet); result aggregation for Tables II and IV; ramp CAD.
+`depth_cluster` and `gaussian` backends; VLM-direct baseline; colour tracking for balls in the ground truth (they carry no tag); the ground-truth camera's exposure lag (`gt.GT_LAG`); result aggregation for Tables II and IV; ramp CAD.

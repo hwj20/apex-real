@@ -212,6 +212,7 @@ class AprilTagPerception:
             T = self._camera_in_W(tags, K, pix)
             if T is not None:
                 self.T_WC = T
+        self.raw = {}                                    # this frame's unfiltered object poses (ground truth uses them)
         if self.T_WC is not None:
             for i, T_CT in tags.items():
                 if i in TABLE_IDS:
@@ -220,6 +221,7 @@ class AprilTagPerception:
                 T_WT = self._on_plane(pix[i], spec, K) if spec.tag_on_top else self.T_WC @ T_CT
                 T_TO = np.eye(4); T_TO[:3, 3] = -np.asarray(spec.tag_offset, float)
                 T_WO = T_WT @ T_TO
+                self.raw[i] = T_WO
                 self.filters.setdefault(i, CVFilter()).update(T_WO[:3, 3], T_WO[:3, :3], t)
         self.last_t = t
         return self.belief(t)

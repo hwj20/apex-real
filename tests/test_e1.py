@@ -67,3 +67,37 @@ def test_e1_replay_predicts_the_fall(tmp_path):
     for h in e1.HORIZONS:
         assert T[h]["lost"] == 0 and T[h]["accuracy"] == 1.0
     assert T[1.0]["dtau_median_s"] < 0.15 and T[1.0]["dpos_median_cm"] < 5
+
+
+def test_gt_labels_the_fall_from_an_overhead_camera(tmp_path):
+    """The overhead camera's frames (60 Hz, looking straight down from 1.5 m) of the same sliding block give its fall
+    time and place to within a frame."""
+    from pglpa import gt
+    from pglpa.perception.apriltag import TableSpec
+    sup = SupportSurface("table", np.array([[-0.06, -0.06], [0.96, -0.06], [0.96, 0.66], [-0.06, 0.66]]))
+    T0 = np.eye(4); T0[:3, 3] = [0.15, 0.3, 0.025]
+    true = ObjectBelief("tag10", "wooden block", T0, np.r_[1.0, 0, 0, 0, 0, 0], np.eye(12) * 1e-8, GEOM,
+                        (0.02, 0.02), (0.05, 0.05))
+    R = rollout.run(SceneBelief(0.0, [true], [sup]), ["tag10"], n=1, horizon=1.6, nominal=True)
+    fall = [e for e in R.events[0] if e.kind == "fall"][0]
+    track = R.tracks["tag10"][0]
+    Kg = np.array([[700.0, 0, 640], [0, 700.0, 360], [0, 0, 1]])
+    T_WC = np.eye(4); T_WC[:3, :3] = np.diag([1.0, -1.0, -1.0]); T_WC[:3, 3] = [0.45, 0.3, 1.5]   # straight down
+    T_CW = np.linalg.inv(T_WC)
+    base = np.full((720, 1280, 3), 128, np.uint8)
+    for i, (x, y) in CORNERS.items():
+        M = np.eye(4); M[:3, 3] = [x, y, 0.0]; _render_tag(base, Kg, T_CW @ M, i, 0.08)
+    d = tmp_path / "gt_cam"; d.mkdir()
+    t_ws = 5000.0
+    for t in np.arange(0.0, 1.6, 1 / 60):
+        img = base.copy()
+        p = track[min(int(np.searchsorted(R.times, t)), len(track) - 1)]
+        if p[2] > -0.05:                                   # still in view near the table top
+            M = np.eye(4); M[:3, 3] = p + [0, 0, 0.025]; _render_tag(img, Kg, T_CW @ M, 10, 0.04)
+        cv2.imwrite(str(d / f"{t_ws + t:.4f}.jpg"), img)
+    objs = {10: ObjectSpec("wooden block", GEOM, 0.04, tag_offset=(0, 0, 0.025))}
+    T, P, per = gt.tracks(d, objs, TableSpec(0.08, 0.06, CORNERS), {"K": Kg.tolist(), "dist": [0] * 5})
+    res = gt.label(T, P, "tag10", per.support, {"tag10": GEOM.radius_xy()})
+    print(res["event"], res["t"] - t_ws, "truth", fall.t, res["pos"], fall.pos)
+    assert res["event"] == "fall" and abs(res["t"] - t_ws - fall.t) < 2 / 60
+    assert np.linalg.norm(np.subtract(res["pos"][:2], fall.pos[:2])) < 0.03
