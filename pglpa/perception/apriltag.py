@@ -34,6 +34,16 @@ class ObjectSpec:
     # cast onto the plane z = tag height, with the camera pose from all corner tags. A 40 mm tag's own PnP is
     # 2-5 cm off in range at 1 m (11/27 synthetic); the plane leaves only the camera pose's error.
     tag_on_top: bool = True
+    # a tag on a vertical face (a rolling jar's end cap): the height of its centre above the table when the object
+    # rests (the jar's radius). Position = the centre's ray at that height; orientation from the tag's own PnP.
+    tag_height: float | None = None
+
+
+def _centre(c: np.ndarray) -> np.ndarray:
+    """The image of a square's centre: where its diagonals cross (the corners' mean is off under perspective)."""
+    a, b = np.cross(np.r_[c[0], 1.0], np.r_[c[2], 1.0]), np.cross(np.r_[c[1], 1.0], np.r_[c[3], 1.0])
+    x = np.cross(a, b)
+    return x[:2] / x[2]
 
 
 @dataclass
@@ -248,7 +258,13 @@ class AprilTagPerception:
                 if i in TABLE_IDS:
                     continue
                 spec = self.objects[i]
-                T_WT = self._on_plane(pix[i], spec, K) if spec.tag_on_top else self.T_WC @ T_CT
+                if spec.tag_height is not None:
+                    T_WT = self.T_WC @ T_CT
+                    T_WT[:3, 3] = self._cast(_centre(pix[i]), spec.tag_height, K)
+                elif spec.tag_on_top:
+                    T_WT = self._on_plane(pix[i], spec, K)
+                else:
+                    T_WT = self.T_WC @ T_CT
                 T_TO = np.eye(4); T_TO[:3, 3] = -np.asarray(spec.tag_offset, float)
                 T_WO = T_WT @ T_TO
                 self.raw[i] = T_WO

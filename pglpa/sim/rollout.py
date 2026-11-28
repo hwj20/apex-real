@@ -174,9 +174,15 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             d.qpos[jadr + 3:jadr + 7] = _quat(R)
             v = o.v + dv
             d.qvel[vadr:vadr + 3] = v
-            if o.geom.kind == "sphere":                   # rolling without slip on the table
-                r = o.geom.size[0]
-                d.qvel[vadr + 3:vadr + 6] = np.array([-v[1], v[0], 0.0]) / r
+            # rolling without slip: spin up x v / r (world frame). A free joint's angular velocity is in the BODY
+            # frame, hence R^T (11/27: a lying jar spun about the wrong axis and veered off sideways)
+            if o.geom.kind == "sphere":
+                w = np.array([-v[1], v[0], 0.0]) / o.geom.size[0]
+                d.qvel[vadr + 3:vadr + 6] = R.T @ w
+            elif o.geom.kind == "cylinder" and abs(R[2, 2]) < 0.5:   # lying on its side: it rolls about its axis
+                a = R[:, 2]
+                w = np.array([-v[1], v[0], 0.0]) / o.geom.size[0]
+                d.qvel[vadr + 3:vadr + 6] = R.T @ ((w @ a) * a)
         mujoco.mj_forward(m, d)
         st = np.zeros(mujoco.mj_stateSize(m, spec))
         mujoco.mj_getState(m, d, st, spec)
