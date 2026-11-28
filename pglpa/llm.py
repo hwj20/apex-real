@@ -1,0 +1,158 @@
+"""Language arbitration (paper Sec. IV-D; plan §3 llm/) and the language model's cached judgments.
+
+arbitrate(): a compact textual rendering of the subgraph, the do-nothing outcome and the surviving candidates'
+outcome descriptors in; a structured answer out (JSON schema enforced by vLLM): intervene yes/no with a reason, the
+preferred candidate's index, and constraints drawn from the fixed predicate vocabulary (types.PREDICATES). The model
+sees numbers but produces none that reach the controller.
+
+vulnerability(): w(c_i, c_j) in [0, 1] for the risk graph, once per label pair. physics_ranges(): plausible mass and
+friction ranges per label, once per label (paper Sec. IV-A). Both cached on disk across runs.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import requests
+
+from .types import Decision, OutcomeDescriptor, Predicate, PREDICATES, SceneBelief
+
+URL = os.environ.get("PGLPA_LLM_URL", "http://127.0.0.1:8000/v1")
+MODEL = os.environ.get("PGLPA_LLM_MODEL", "qwen3-vl-8b")
+CACHE = Path.home() / ".cache" / "pglpa_llm.json"
+_key = None
+
+
+def _api_key() -> str:
+    global _key
+    if _key is None:
+        _key = os.environ.get("PGLPA_LLM_KEY") or subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "wanjinghuang@styx.cs.ucsb.edu", "cat ~/.config/vlm_serve/api_key"],
+            capture_output=True, text=True, timeout=20).stdout.strip()
+    return _key
+
+
+def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float = 15.0) -> tuple[dict, str, float]:
+    """(parsed answer, raw text, seconds). The schema is enforced by the server (structured outputs)."""
+    t = time.perf_counter()
+    r = requests.post(f"{URL}/chat/completions", headers={"Authorization": f"Bearer {_api_key()}"},
+                      json={"model": MODEL, "max_tokens": max_tokens, "temperature": 0,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "response_format": {"type": "json_schema",
+                                                "json_schema": {"name": "answer", "schema": schema}}},
+                      timeout=timeout)
+    r.raise_for_status()
+    raw = r.json()["choices"][0]["message"]["content"]
+    return json.loads(raw), raw, time.perf_counter() - t
+
+
+# ---------------------------------------------------------------- cached judgments
+def _cache() -> dict:
+    try:
+        return json.loads(CACHE.read_text())
+    except Exception:                                     # noqa: BLE001 - a missing or broken cache starts empty
+        return {}
+
+
+def _save(c: dict) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps(c, indent=1))
+
+
+def vulnerability(label_a: str, label_b: str) -> float:
+    """How bad it is if this happens, 0..1: label_b == 'fall' -> the object a falls off the table; else a and b
+    collide at walking pace. Cached per pair."""
+    c = _cache()
+    key = f"w|{label_a}|{label_b}"
+    if key not in c:
+        what = (f"a {label_a} falls off a table onto the floor" if label_b == "fall"
+                else f"a {label_a} bumps into a {label_b} at about 0.3 m/s")
+        ans, _, _ = chat_json(
+            f"A household robot watches a table. How undesirable is it if {what}? Consider breakage, spills, "
+            f"injury, mess, and harm to a soft or valuable thing. Answer with a number from 0 (harmless) to 1 "
+            f"(clearly harmful), and one short reason.",
+            {"type": "object", "properties": {"w": {"type": "number", "minimum": 0, "maximum": 1},
+                                              "reason": {"type": "string"}}, "required": ["w", "reason"]},
+            max_tokens=60)
+        c[key] = {"w": float(ans["w"]), "reason": ans["reason"]}
+        _save(c)
+    return c[key]["w"]
+
+
+def physics_ranges(label: str) -> dict:
+    """{'mass': (lo, hi) kg, 'friction': (lo, hi)} for a label, from the language model, cached."""
+    c = _cache()
+    key = f"phys|{label}"
+    if key not in c:
+        # grams: asked for kg, the model gave a tennis ball 55-60 'kg' (11/27); grams is how people say it
+        ans, _, _ = chat_json(
+            f"Give a plausible range for the mass in grams of a typical {label}, and for its sliding friction "
+            f"coefficient on a laminate table. Ranges, not single values.",
+            {"type": "object", "properties": {"grams_lo": {"type": "number"}, "grams_hi": {"type": "number"},
+                                              "mu_lo": {"type": "number"}, "mu_hi": {"type": "number"}},
+             "required": ["grams_lo", "grams_hi", "mu_lo", "mu_hi"]}, max_tokens=60)
+        c[key] = {"mass": (ans["grams_lo"] / 1000.0, ans["grams_hi"] / 1000.0), "friction": (ans["mu_lo"], ans["mu_hi"])}
+        _save(c)
+    return c[key]
+
+
+# ---------------------------------------------------------------- arbitration
+def render(belief: SceneBelief, sub, screen) -> str:
+    """The compact text the model reads: the risky edges with labels and relative motion, the do-nothing outcome,
+    and one line per surviving candidate."""
+    objs = {o.id: o for o in belief.objects}
+    lines = ["Objects on the table (W: metres, table frame):"]
+    for o in belief.objects:
+        lines.append(f"- {o.id}: {o.label}{' (to protect)' if o.protected else ''}, at ({o.p[0]:.2f}, {o.p[1]:.2f}), "
+                     f"moving {float((o.v[:2] ** 2).sum()) ** 0.5:.2f} m/s")
+    lines.append("Risky relations:")
+    for e in sub.edges:
+        if e.kind == "fall":
+            lines.append(f"- {objs[e.i].label} reaches the table edge in {e.tau:.1f} s")
+        else:
+            lines.append(f"- {objs[e.i].label} and {objs[e.j].label} come within {max(e.d_min, 0):.2f} m in {e.tau:.1f} s")
+    if screen.hazard:
+        haz = objs[screen.hazard]
+        lines.append(f"If the robot does nothing: harm in {screen.p_null * 100:.0f}% of simulated futures, the first "
+                     f"involving the {haz.label}, about {screen.tau:.2f} s from now.")
+    lines.append("Candidate interventions (simulated on the same futures):")
+    for k, (a, o) in enumerate(screen.candidates):
+        lines.append(f"[{k}] {a.skill} with the {a.arm} arm: harm still in {o.p_harm * 100:.0f}% of futures, time "
+                     f"margin {o.time_margin:.2f} s, closest pass to other objects {o.min_clearance:.2f} m"
+                     + (f", side effects: {'; '.join(o.side_effects)}" if o.side_effects else ""))
+    return "\n".join(lines)
+
+
+DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intervene": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "candidate": {"type": "integer"},
+        "constraints": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"kind": {"type": "string", "enum": list(PREDICATES)},
+                           "object": {"type": "string"}, "bound": {"type": "number", "enum": [0.1, 0.3]}},
+            "required": ["kind", "object"]}},
+    },
+    "required": ["intervene", "reason", "candidate", "constraints"],
+}
+
+
+def arbitrate(belief: SceneBelief, sub, screen) -> tuple[Decision, dict]:
+    """-> (Decision, record for llm.json: prompt, raw reply, latency)."""
+    vocab = "\n".join(f"- {k}: {v}" for k, v in PREDICATES.items())
+    prompt = (f"You supervise a robot that is busy with its own task. Something on the table may come to harm. "
+              f"Decide whether the robot should step in, and if so with which candidate.\n\n{render(belief, sub, screen)}"
+              f"\n\nAnswer: intervene (true/false), a one-sentence reason, the index of the best candidate (-1 if "
+              f"none), and any constraints the motion must respect, chosen only from this list:\n{vocab}")
+    ans, raw, dt = chat_json(prompt, DECISION_SCHEMA, max_tokens=160)
+    k = int(ans.get("candidate", -1))
+    ok = 0 <= k < len(screen.candidates)
+    cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]
+    d = Decision(intervene=bool(ans["intervene"]) and ok, reason=ans.get("reason", ""), candidate_idx=k if ok else None,
+                 constraints=cons, path="full" if ans["intervene"] and ok else "dismiss_llm")
+    return d, {"prompt": prompt, "raw": raw, "parsed": ans, "latency_s": dt, "model": MODEL}

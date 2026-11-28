@@ -1,0 +1,94 @@
+"""Key tests (no robot): the risk graph's edge times, rollouts against the analytic fall time and a blocking arm,
+AprilTag poses on synthetic images, and the pipeline's dismissal of a benign case."""
+import math
+
+import cv2
+import numpy as np
+import pytest
+
+from pglpa import graph, skills, stage1
+from pglpa.perception.apriltag import DICT, AprilTagPerception, ObjectSpec, TableSpec
+from pglpa.sim import rollout
+from pglpa.types import CollisionProxy, ObjectBelief, SceneBelief, SupportSurface
+
+TABLE = SupportSurface("table", np.array([[0, 0], [1.2, 0], [1.2, 0.6], [0, 0.6]], float))
+COV = np.diag([0.005 ** 2] * 3 + [np.radians(2) ** 2] * 3 + [0.03 ** 2] * 3 + [0.1 ** 2] * 3)
+
+
+def ball(v=(0.5, 0, 0), p=(0.3, 0.3), r=0.033, label="egg"):
+    T = np.eye(4); T[:3, 3] = [p[0], p[1], r]
+    return ObjectBelief("b", label, T, np.r_[v, 0, 0, 0], COV, CollisionProxy("sphere", (r,)), (0.05, 0.06), (0.5, 0.8))
+
+
+def robot_at_far_end():
+    Tb = np.eye(4); Tb[:3, :3] = [[-1, 0, 0], [0, -1, 0], [0, 0, 1]]; Tb[:3, 3] = [1.45, 0.3, -0.75]
+    return skills.RobotPose.from_mount(Tb, {"left": (0.071, 0.221, 0.752), "right": (0.071, -0.221, 0.752)},
+                                       {"left": np.array([0.22, 0.2, 0.85]), "right": np.array([0.22, -0.2, 0.85])})
+
+
+def test_fall_edge_time_matches_geometry():
+    g = graph.risk_graph(SceneBelief(0, [ball()], [TABLE]), graph.Weights(ask=lambda a, b: 1.0))
+    assert g.edges[0].kind == "fall" and g.edges[0].tau == pytest.approx(1.8, abs=1e-6)
+
+
+def test_rollout_predicts_the_fall_near_the_analytic_time():
+    R = rollout.run(SceneBelief(0, [ball()], [TABLE]), ["b"], n=1, horizon=3.0, nominal=True)
+    falls = [e for e in R.events[0] if e.kind == "fall"]
+    assert falls and falls[0].t == pytest.approx(1.8, abs=0.1)
+
+
+def test_a_barrier_at_the_edge_keeps_the_ball_on_the_table():
+    b = SceneBelief(0, [ball()], [TABLE])
+    W = graph.Weights(ask=lambda a, c: 1.0)
+    s = stage1.screen(b, graph.risk_graph(b, W), W, robot_at_far_end())
+    assert s.p_null > 0.9 and s.candidates
+    assert min(o.p_harm for _, o in s.candidates) < 0.2
+
+
+def test_benign_fall_is_dismissed_by_the_graph():
+    W = graph.Weights(ask=lambda a, c: 0.1)            # the language model's judgment of a tennis ball falling
+    g = graph.risk_graph(SceneBelief(0, [ball(label="tennis ball")], [TABLE]), W)
+    assert not g.triggered
+
+
+def _render_tag(img, K, T_CT, tag_id, size):
+    """Draw the tag into img by the homography of its square under pose T_CT (camera from tag)."""
+    px = 400
+    m = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(DICT), tag_id, px, borderBits=1)
+    pad = 60
+    src = cv2.copyMakeBorder(m, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+    h = size / 2 * (px + 2 * pad) / px
+    obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]])
+    P = (T_CT[:3, :3] @ obj.T).T + T_CT[:3, 3]
+    uv = (K @ P.T).T; uv = uv[:, :2] / uv[:, 2:]
+    S = np.float32([[0, 0], [src.shape[1], 0], [src.shape[1], src.shape[0]], [0, src.shape[0]]])
+    H = cv2.getPerspectiveTransform(S, uv.astype(np.float32))
+    warped = cv2.warpPerspective(src, H, (img.shape[1], img.shape[0]), borderValue=0, flags=cv2.INTER_LINEAR)
+    mask = cv2.warpPerspective(np.full_like(src, 255), H, (img.shape[1], img.shape[0])) > 0
+    img[mask] = warped[mask][:, None] if img.ndim == 3 else warped[mask]
+
+
+def test_apriltag_table_frame_and_object_pose():
+    K = np.array([[455.0, 0, 320], [0, 455.0, 180], [0, 0, 1]])
+    # a camera like the robot's head: 0.55 m above the table top, 0.6 m back from its near edge, looking at its centre
+    eye, at = np.array([-0.6, 0.3, 0.55]), np.array([0.45, 0.3, 0.0])
+    z = (at - eye) / np.linalg.norm(at - eye)
+    x = np.cross(z, [0, 0, 1.0]); x /= np.linalg.norm(x)
+    T_WC = np.eye(4); T_WC[:3, :3] = np.column_stack([x, np.cross(z, x), z]); T_WC[:3, 3] = eye
+    T_CW = np.linalg.inv(T_WC)
+    K = np.array([[910.0, 0, 640], [0, 910.0, 360], [0, 0, 1]])        # the D415 colour at 1280 x 720
+    img = np.full((720, 1280, 3), 128, np.uint8)
+    corners = {0: (0.0, 0.0), 1: (0.9, 0.0), 2: (0.9, 0.6), 3: (0.0, 0.6)}
+    for i, (x, y) in corners.items():
+        T_WT = np.eye(4); T_WT[:3, 3] = [x, y, 0.0]
+        _render_tag(img, K, T_CW @ T_WT, i, 0.08)
+    obj = np.eye(4); obj[:3, 3] = [0.45, 0.3, 0.06]                  # the object's tag on its top, 6 cm up
+    _render_tag(img, K, T_CW @ obj, 10, 0.04)
+    per = AprilTagPerception({10: ObjectSpec("cup", CollisionProxy("cylinder", (0.04, 0.06)), 0.04,
+                                             tag_offset=(0, 0, 0.06))}, TableSpec(0.08, 0.06, corners))
+    b = per.update({"bgr": img, "K": K, "t": 0.0})
+    assert per.support is not None
+    for i, (x, y) in corners.items():                                 # the table frame itself
+        assert np.linalg.norm(per.corner_W[i][:2] - [x, y]) < 0.01
+    o = b.objects[0]
+    assert np.linalg.norm(o.p - np.array([0.45, 0.3, 0.0])) < 0.01   # plan M0: static tag pose error < 1 cm

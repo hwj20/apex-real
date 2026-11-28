@@ -1,0 +1,102 @@
+"""Stage I: counterfactual screening (paper Sec. IV-C).
+
+1. Is there a hazard? N rollouts under 'do nothing'; p_null = the share with a harm event, tau = a conservative
+   (early) quantile of when it happens. p_null < ETA: dismissed, the robot carries on.
+2. What could be done? Each candidate of the skill grid (skills.candidates) is rolled out on the same N samples
+   (the same seed) with the robot's paddle following its nominal motion -> an OutcomeDescriptor (Eq. 4).
+   Candidates with a negative time margin are dropped.
+
+Harm (the physical half of h, Eq. 1): a fall of a body whose fall edge weighs >= W_HARM, or a contact between two
+non-robot bodies whose pair weighs >= W_HARM at a relative speed above V_HARM. The semantic half (is it undesirable)
+lives in those weights (graph.Weights: the language model's cached judgment per label pair).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import graph, skills
+from .sim import rollout
+from .types import Action, OutcomeDescriptor, SceneBelief
+
+ETA = 0.3            # p_null below this: no hazard
+TAU_Q = 0.2          # tau = this quantile of the harm times (early: conservative)
+W_HARM = 0.5
+V_HARM = 0.10        # m/s
+N_SAMPLES = 16
+
+
+@dataclass
+class Screen:
+    p_null: float
+    tau: float                                   # s from the belief's stamp
+    hazard: str | None                           # the body most often harmed
+    candidates: list[tuple[Action, OutcomeDescriptor]]
+    null_rollouts: rollout.Rollouts
+    seconds: float = 0.0
+
+
+def harm_events(events, weights: graph.Weights, belief: SceneBelief) -> list:
+    out = []
+    objs = {o.id: o for o in belief.objects}
+    for e in events:
+        if e.kind == "fall" and weights(objs[e.a], "fall") >= W_HARM:
+            out.append(e)
+        elif e.kind == "contact" and e.b in objs and e.speed > V_HARM:
+            if max(weights(objs[e.a], objs[e.b]), weights(objs[e.b], objs[e.a])) >= W_HARM:
+                out.append(e)
+    return out
+
+
+def _p_and_tau(R: rollout.Rollouts, weights, belief):
+    times, who = [], []
+    for ev in R.events:
+        h = harm_events(ev, weights, belief)
+        if h:
+            first = min(h, key=lambda e: e.t)
+            times.append(first.t)
+            who.append(first.a)
+    p = len(times) / max(1, len(R.events))
+    tau = float(np.quantile(times, TAU_Q)) if times else np.inf
+    hazard = max(set(who), key=who.count) if who else None
+    return p, tau, hazard
+
+
+def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, robot: skills.RobotPose | None,
+           n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0) -> Screen:
+    import time
+    t0 = time.time()
+    dyn = [b for b in sub.bodies if any(o.id == b for o in belief.objects)]
+    R0 = rollout.run(belief, dyn, n=n, horizon=horizon, seed=seed)
+    p_null, tau, hazard = _p_and_tau(R0, weights, belief)
+    cands = []
+    if p_null >= ETA and robot is not None and hazard is not None:
+        # the hazard body's mean do-nothing track, cut where it leaves the table
+        track = R0.tracks[hazard].mean(axis=0)
+        H = min(horizon, tau + 1.0)
+        obj = belief.by_id(hazard)
+        for a in skills.candidates(robot, track, R0.times, tau, obj.geom.radius_xy()):
+            margin = tau - (skills.T_PLAN + a.t_exec)
+            if margin <= 0:
+                continue
+            body = skills.body_for(robot, a)
+            R = rollout.run(belief, dyn, n=n, horizon=H, robot=[body], seed=seed)
+            p, _, _ = _p_and_tau(R, weights, belief)
+            side, clear = [], np.inf
+            for ev in R.events:
+                for e in ev:
+                    if e.kind == "contact" and e.b == body.name and e.a != hazard:
+                        side.append(f"touches {e.a}")
+            for k, trk in R.tracks.items():
+                if k == hazard:
+                    continue
+                Q = np.array([body.path(t) for t in R.times])
+                clear = min(clear, float(np.min(np.linalg.norm(trk.mean(0) - Q, axis=1))))
+            for o in belief.objects:
+                if o.id not in R.tracks and o.id != hazard:
+                    Q = np.array([body.path(t) for t in R.times])
+                    clear = min(clear, float(np.min(np.linalg.norm(Q - o.p, axis=1))) - o.geom.radius_xy())
+            cands.append((a, OutcomeDescriptor(p_harm=p, time_margin=margin, min_clearance=clear,
+                                               peak_torque_ratio=0.0, side_effects=sorted(set(side)))))
+    return Screen(p_null, tau, hazard, cands, R0, time.time() - t0)

@@ -1,0 +1,91 @@
+"""The PGLPA control loop (paper Alg. 1) and its method variants for Table II / IV (plan §6).
+
+step(belief) runs one perception tick's worth of decision:
+  graph -> trigger? -> Stage I (do nothing: p_null, tau; candidates) -> reflex if the margin cannot wait for the
+  language model, else LLM arbitration -> (Stage II: not yet, the Stage I candidate is used) -> Decision + Action.
+Every stage is timed (timing.StageTimer) and its output is returned for the trial log.
+
+Methods: 'pglpa_full' (Stage II pending: same as stage1_only for now), 'pglpa_stage1', 'llm_graph' (no rollout
+descriptors in the prompt), 'reactive_ttc'. 'vlm_direct' needs the image and lives in baselines (not yet).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import graph, llm, skills, stage1
+from .timing import StageTimer
+from .types import Action, Decision, SceneBelief
+
+LLM_EXPECTED = 1.0          # s: the arbitration latency the reflex path assumes (M1 replaces it with a measurement)
+NO_ROLLOUT = ("llm_graph",)
+
+
+@dataclass
+class StepResult:
+    decision: Decision
+    action: Action | None
+    sub: graph.Subgraph | None = None
+    screen: stage1.Screen | None = None
+    llm_record: dict | None = None
+    timing: list = field(default_factory=list)
+
+
+class PGLPA:
+    def __init__(self, robot: skills.RobotPose, method: str = "pglpa_full", n_samples: int = stage1.N_SAMPLES,
+                 use_llm_weights: bool = True, reflex: bool = True):
+        self.robot, self.method, self.n, self.reflex = robot, method, n_samples, reflex
+        self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
+        self.calls = {"sim": 0, "llm": 0}
+
+    def step(self, belief: SceneBelief) -> StepResult:
+        T = StageTimer()
+        with T("graph"):
+            sub = graph.risk_graph(belief, self.weights)
+        if not sub.triggered:
+            return StepResult(Decision(False, "graph: nothing risky", None, path="dismiss_graph"), None, sub,
+                              timing=T.records)
+        with T("stage1"):
+            scr = stage1.screen(belief, sub, self.weights, self.robot, n=self.n)
+        self.calls["sim"] += 1 + len(scr.candidates)
+        if scr.p_null < stage1.ETA:
+            return StepResult(Decision(False, f"do nothing: harm in {scr.p_null:.0%} of futures", None,
+                                       path="dismiss_stage1"), None, sub, scr, timing=T.records)
+        viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates)]
+        if self.reflex and viable and max(o.time_margin for _, _, o in viable) < LLM_EXPECTED:
+            clean = [v for v in viable if not v[2].side_effects] or viable
+            i, a, o = min(clean, key=lambda v: (v[2].p_harm, -v[2].time_margin))
+            return StepResult(Decision(True, f"reflex: margin {o.time_margin:.2f} s is shorter than arbitration",
+                                       i, path="reflex"), a, sub, scr, timing=T.records)
+        with T("llm"):
+            if self.method in NO_ROLLOUT:
+                bare = stage1.Screen(scr.p_null, scr.tau, scr.hazard,
+                                     [(a, o.__class__(np.nan, o.time_margin, np.nan, 0.0)) for a, o in scr.candidates],
+                                     scr.null_rollouts)
+                d, rec = llm.arbitrate(belief, sub, bare)
+            else:
+                d, rec = llm.arbitrate(belief, sub, scr)
+        self.calls["llm"] += 1
+        action = scr.candidates[d.candidate_idx][0] if d.intervene else None
+        return StepResult(d, action, sub, scr, rec, T.records)
+
+
+def reactive_ttc(belief: SceneBelief, robot: skills.RobotPose, ttc_threshold: float = 1.5) -> StepResult:
+    """Baseline: the nearest approaching pair (or edge) below a time-to-contact threshold gets a fixed BLOCK at the
+    predicted meeting point, no physics, no semantics."""
+    T = StageTimer()
+    with T("graph"):
+        sub = graph.risk_graph(belief, graph.Weights(ask=lambda a, b: 1.0))
+    if not sub.edges or sub.edges[0].tau > ttc_threshold:
+        return StepResult(Decision(False, "ttc above threshold", None, path="dismiss_graph"), None, sub,
+                          timing=T.records)
+    e = sub.edges[0]
+    o = belief.by_id(e.i)
+    p = o.p + o.v * e.tau
+    yaw = float(np.arctan2(o.v[1], o.v[0]))
+    for arm in ("left", "right"):
+        if skills.reachable(robot, arm, p):
+            a = Action("BLOCK", {"point": p.tolist(), "yaw": yaw, "frac": 1.0}, skills.t_move(robot, arm, p), arm)
+            return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
+    return StepResult(Decision(False, "ttc: out of reach", None, path="dismiss_graph"), None, sub, timing=T.records)

@@ -1,0 +1,116 @@
+"""The interaction graph and its trigger (paper Sec. IV-B, Eq. 3; plan §3 graph/).
+
+Nodes: the objects, the robot e (not used for third-party edges yet) and the supports. Edges:
+- object-object (i, j): under a constant twist, the minimum surface separation d_min over the horizon and the time
+  tau it is reached (the contact time if they touch);
+- object-support (i, s): tau = when i's centre leaves the support polygon, d_min = 0 if it does within the horizon.
+Each edge: rho = w(c_i, c_j) * exp(-tau / tau0) * [d_min < d0]. r_t = max rho; physics runs only when r_t > theta_r,
+and only on the bodies of the top-k edges.
+w comes from a cache keyed by the label pair (the language model fills it once per pair: llm.vulnerability()).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .types import ObjectBelief, SceneBelief
+
+TAU0 = 1.5          # s: how fast risk fades with the time to the event
+D0 = 0.03           # m: a pass closer than this counts as a meeting
+THETA_R = 0.2       # trigger threshold on r_t
+TOP_K = 3
+HORIZON = 6.0       # s: the longest event time the plan designs for (the 'long' level, §2)
+
+
+@dataclass
+class Edge:
+    i: str
+    j: str                       # an object id, or the support's name for a fall edge
+    kind: str                    # 'pair' | 'fall'
+    tau: float
+    d_min: float
+    w: float
+    rho: float
+
+
+@dataclass
+class Subgraph:
+    edges: list[Edge]
+    r_t: float
+    bodies: list[str] = field(default_factory=list)      # the objects the rollouts treat as dynamic
+
+    @property
+    def triggered(self) -> bool:
+        return self.r_t > THETA_R
+
+
+class Weights:
+    """w(c_i, c_j) in [0, 1] by label pair, cached. `ask(label_i, label_j_or_'fall')` fills a missing pair (the
+    language model, llm.vulnerability); without it, DEFAULT decides (a protected body or a fall is worth checking)."""
+
+    def __init__(self, ask=None):
+        self.cache: dict[tuple, float] = {}
+        self.ask = ask
+
+    def __call__(self, a: ObjectBelief, b: ObjectBelief | str) -> float:
+        key = (a.label, b if isinstance(b, str) else b.label)
+        if key not in self.cache:
+            if self.ask is not None:
+                self.cache[key] = float(self.ask(*key))
+            else:
+                prot = isinstance(b, ObjectBelief) and (b.protected or a.protected)
+                self.cache[key] = 1.0 if (b == "fall" or prot) else 0.3
+        return self.cache[key]
+
+
+def pair_edge(a: ObjectBelief, b: ObjectBelief, horizon: float = HORIZON) -> tuple[float, float]:
+    """(tau, d_min): constant relative velocity in the table plane (the objects slide/roll on the table)."""
+    r0 = (b.p - a.p)[:2]
+    v = (b.v - a.v)[:2]
+    R = a.geom.radius_xy() + b.geom.radius_xy()
+    vv = float(v @ v)
+    if vv < 1e-8:
+        return np.inf, float(np.linalg.norm(r0)) - R
+    # contact: |r0 + v t| = R
+    bq, cq = 2 * float(r0 @ v), float(r0 @ r0) - R * R
+    disc = bq * bq - 4 * vv * cq
+    if disc >= 0:
+        t_hit = (-bq - np.sqrt(disc)) / (2 * vv)
+        if 0 <= t_hit <= horizon:
+            return float(t_hit), 0.0
+        if cq <= 0:                                     # already touching
+            return 0.0, 0.0
+    t_min = float(np.clip(-(r0 @ v) / vv, 0, horizon))
+    return (t_min if t_min > 0 else np.inf), float(np.linalg.norm(r0 + v * t_min)) - R
+
+
+def risk_graph(belief: SceneBelief, weights: Weights, horizon: float = HORIZON) -> Subgraph:
+    edges = []
+    objs = belief.objects
+    for s in belief.supports:
+        for o in objs:
+            if not s.contains(o.p[:2])[0]:
+                continue                                 # not on this support
+            tau = s.exit_time(o.p[:2], o.v[:2], horizon)
+            if np.isfinite(tau):
+                w = weights(o, "fall")
+                edges.append(Edge(o.id, s.name, "fall", tau, 0.0, w, w * np.exp(-tau / TAU0)))
+    for a_i in range(len(objs)):
+        for b_i in range(a_i + 1, len(objs)):
+            a, b = objs[a_i], objs[b_i]
+            tau, d = pair_edge(a, b, horizon)
+            if not np.isfinite(tau):
+                continue
+            w = max(weights(a, b), weights(b, a))
+            rho = w * np.exp(-tau / TAU0) * float(d < D0)
+            edges.append(Edge(a.id, b.id, "pair", tau, d, w, rho))
+    edges.sort(key=lambda e: -e.rho)
+    top = edges[:TOP_K]
+    bodies = []
+    for e in top:
+        for n in (e.i, e.j):
+            if e.kind == "pair" or n == e.i:
+                if n not in bodies:
+                    bodies.append(n)
+    return Subgraph(edges=top, r_t=top[0].rho if top else 0.0, bodies=bodies)
