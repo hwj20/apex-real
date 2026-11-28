@@ -84,11 +84,11 @@ def test_apriltag_table_frame_and_object_pose():
         _render_tag(img, K, T_CW @ T_WT, i, 0.08)
     obj = np.eye(4); obj[:3, 3] = [0.45, 0.3, 0.06]                  # the object's tag on its top, 6 cm up
     _render_tag(img, K, T_CW @ obj, 10, 0.04)
-    per = AprilTagPerception({10: ObjectSpec("cup", CollisionProxy("cylinder", (0.04, 0.06)), 0.04,
-                                             tag_offset=(0, 0, 0.06))}, TableSpec(0.08, 0.06, corners))
+    per = AprilTagPerception({10: ObjectSpec("cup", CollisionProxy("cylinder", (0.04, 0.03)), 0.04,
+                                             tag_offset=(0, 0, 0.03))}, TableSpec(0.08, 0.06, corners))
     b = per.update({"bgr": img, "K": K, "t": 0.0})
     assert per.support is not None
     for i, (x, y) in corners.items():                                 # the table frame itself
         assert np.linalg.norm(per.corner_W[i][:2] - [x, y]) < 0.01
     o = b.objects[0]
-    assert np.linalg.norm(o.p - np.array([0.45, 0.3, 0.0])) < 0.01   # plan M0: static tag pose error < 1 cm
+    assert np.linalg.norm(o.p - np.array([0.45, 0.3, 0.03])) < 0.01   # plan M0: static tag pose error < 1 cm

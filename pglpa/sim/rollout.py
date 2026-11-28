@@ -60,14 +60,16 @@ class Rollouts:
     tracks: dict[str, np.ndarray] = field(default_factory=dict)
 
 
+# Objects' geoms have priority 1: MuJoCo mixes two geoms' friction by max, so against the table's 0.5 a sampled
+# friction below 0.5 never acted (11/27); with priority the object's own sampled value defines its contacts.
 def _geom_xml(o: ObjectBelief, name: str) -> str:
     g = o.geom
     rgba = 'rgba="0.8 0.3 0.2 1"'
     if g.kind == "sphere":
-        return f'<geom name="{name}" type="sphere" size="{g.size[0]}" condim="6" {rgba}/>'
+        return f'<geom name="{name}" type="sphere" size="{g.size[0]}" condim="6" priority="1" {rgba}/>'
     if g.kind == "box":
-        return f'<geom name="{name}" type="box" size="{g.size[0]} {g.size[1]} {g.size[2]}" condim="4" {rgba}/>'
-    return f'<geom name="{name}" type="cylinder" size="{g.size[0]} {g.size[1]}" condim="6" {rgba}/>'
+        return f'<geom name="{name}" type="box" size="{g.size[0]} {g.size[1]} {g.size[2]}" condim="4" priority="1" {rgba}/>'
+    return f'<geom name="{name}" type="cylinder" size="{g.size[0]} {g.size[1]}" condim="6" priority="1" {rgba}/>'
 
 
 def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = ()) -> str:
@@ -91,7 +93,7 @@ def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
     for r in robot:
         p0 = r.path(0.0)
         parts.append(f'<body name="{r.name}" mocap="true" pos="{p0[0]} {p0[1]} {p0[2]}" quat="{" ".join(map(str, r.quat))}">'
-                     f'<geom name="g_{r.name}" type="box" size="{r.half[0]} {r.half[1]} {r.half[2]}" priority="1" condim="3" '
+                     f'<geom name="g_{r.name}" type="box" size="{r.half[0]} {r.half[1]} {r.half[2]}" priority="2" condim="3" '
                      f'friction="0.4 0 0" rgba="0.2 0.4 0.9 1"/></body>')   # the arm's contacts: plain sliding friction (a
         # ball's rolling-friction contact against the arm turned its spin into a 2 m/s rebound, 11/27)
     parts.append("</worldbody></mujoco>")
@@ -125,7 +127,7 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
     gid = {k: mujoco.mj_name2id(base, mujoco.mjtObj.mjOBJ_GEOM, "g_" + k) for k in bodies}
     models, states = [], []
     spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
-    d = mujoco.MjData(base)
+    d, scratch = mujoco.MjData(base), mujoco.MjData(base)
     for i in range(n):
         m = copy.copy(base)
         mujoco.mj_resetData(m, d)
@@ -135,6 +137,11 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             m.body_inertia[bid[k]] *= mass / max(m.body_mass[bid[k]], 1e-9)
             m.body_mass[bid[k]] = mass
             m.geom_friction[gid[k], 0] = mu
+        # the solver's inverse weights are computed at compile time from the compiled masses: without this a 20 g
+        # block kept the contact of its 125 g default-density self and slid 4x too far, bouncing (11/27)
+        mujoco.mj_setConst(m, scratch)
+        mujoco.mj_resetData(m, d)
+        for k, o in bodies.items():
             jadr = m.jnt_qposadr[m.body_jntadr[bid[k]]]
             vadr = m.jnt_dofadr[m.body_jntadr[bid[k]]]
             if nominal:

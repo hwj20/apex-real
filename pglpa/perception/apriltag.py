@@ -190,8 +190,9 @@ class AprilTagPerception:
         return np.linalg.inv(T_CW)
 
     def _on_plane(self, px: np.ndarray, spec: ObjectSpec, K: np.ndarray) -> np.ndarray:
-        """T_WT of a tag lying flat at height tag_offset z: its corner rays meet the plane z = h in W."""
-        h = float(spec.tag_offset[2])
+        """T_WT of a tag lying flat on top of an upright object: its corner rays meet the plane z = h in W, h = the
+        object's centre height (its proxy's bottom) + the tag's offset above the centre."""
+        h = spec.geom.bottom() + float(spec.tag_offset[2])
         uv = cv2.undistortPoints(px.reshape(-1, 1, 2).astype(np.float64), K, self.dist).reshape(-1, 2)
         R, o = self.T_WC[:3, :3], self.T_WC[:3, 3]
         d = np.c_[uv, np.ones(len(uv))] @ R.T                     # ray directions in W

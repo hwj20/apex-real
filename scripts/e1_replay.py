@@ -1,0 +1,58 @@
+"""E1 offline replay (plan §6): a perception backend over recorded trials -> replay_<backend>/beliefs.jsonl and
+predictions.json per trial; then, with --eval, the Table III numbers for the trials that have outcome.json.
+
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/e1_replay.py --backend apriltag [--eval] trial_dir ...
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pglpa import d415, e1, scene_config                   # noqa: E402
+from pglpa.types import to_jsonable                         # noqa: E402
+
+
+def backend(name: str):
+    if name == "apriltag":
+        from pglpa.perception.apriltag import AprilTagPerception
+        return AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
+    raise SystemExit(f"backend {name!r} is not written yet (plan §4: depth_cluster, gaussian)")
+
+
+def obj_id(label: str) -> str:
+    ids = [i for i, s in scene_config.OBJECTS.items() if s.label == label]
+    if len(ids) != 1:
+        raise SystemExit(f"object {label!r}: {len(ids)} tags in scene_config.OBJECTS")
+    return f"tag{ids[0]}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", default="apriltag")
+    ap.add_argument("--eval", action="store_true")
+    ap.add_argument("trials", nargs="+", type=Path)
+    a = ap.parse_args()
+    for d in a.trials:
+        meta = json.loads((d / "meta.json").read_text())
+        out = d / f"replay_{a.backend}"
+        out.mkdir(exist_ok=True)
+        with open(out / "beliefs.jsonl", "w") as fh:
+            res = e1.replay(d415.Recording(d / "d415"), backend(a.backend), obj_id(meta["object"]),
+                            log=lambda b: fh.write(json.dumps(to_jsonable(b)) + "\n"))
+        e1.save(out / "predictions.json", res)
+        print(d.name, f"seen {res['seen']}/{res['frames']}", "entry", res["entry_t"],
+              [(p["after"], round(p.get("p_event", -1), 2), p.get("kind"), p.get("tau") and round(p["tau"], 2))
+               for p in res["predictions"]])
+    if a.eval:
+        T = e1.evaluate(a.trials, a.backend)
+        for h, t in T.items():
+            print(f"{h:.1f} s: {t['trials']} trials, lost {t['lost']}, accuracy {t['accuracy']}, |dtau| median "
+                  f"{t['dtau_median_s']} s, position {t['dpos_median_cm']} cm, Brier {t['brier']}")
+        print(e1.latex_row(a.backend, T))
+
+
+if __name__ == "__main__":
+    main()
