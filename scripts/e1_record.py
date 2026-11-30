@@ -28,17 +28,27 @@ from pglpa.trial_log import Trial                         # noqa: E402
 API = "http://127.0.0.1:8766"
 
 
-def clock_offset(k: int = 7) -> dict:
-    """Pi minus workstation clock (s), from the ssh round trip with the smallest delay."""
-    best = None
-    for _ in range(k):
-        t0 = time.time()
-        out = subprocess.run(["ssh", *d415.SSH, d415.PI, "date +%s.%N"], capture_output=True, text=True, timeout=10,
-                             stdin=subprocess.DEVNULL)
-        t1 = time.time()
-        if out.returncode == 0 and (best is None or t1 - t0 < best[0]):
-            best = (t1 - t0, float(out.stdout) - (t0 + t1) / 2)
-    return {"clock_offset": best[1], "clock_offset_rtt": best[0]}
+def clock_offset(k: int = 40, fast: int = 8) -> tuple[float, float]:
+    """Pi minus workstation clock (s) and its round trip (s): k exchanges over ONE ssh connection, the median offset
+    of the `fast` quickest. 11/29: a new ssh per exchange took 0.4-1 s, so its midpoint was good to only +-0.2 s,
+    while NTP on both left them 65 ms apart; one connection's exchanges take 3-6 ms."""
+    p = subprocess.Popen(["ssh", *d415.SSH, d415.PI, 'python3 -u -c "import sys,time\nfor l in sys.stdin: '
+                          'print(repr(time.time()), flush=True)"'],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    ex = []
+    try:
+        for _ in range(k):
+            t0 = time.time()
+            p.stdin.write("x\n"); p.stdin.flush()
+            tp = float(p.stdout.readline())
+            t1 = time.time()
+            ex.append((t1 - t0, tp - (t0 + t1) / 2))
+            time.sleep(0.02)
+    finally:
+        p.stdin.close(); p.wait(5)
+    ex = sorted(ex[3:])[:fast]                      # the first exchanges pay the interpreter's start
+    offs = sorted(o for _, o in ex)
+    return offs[len(offs) // 2], ex[-1][0]
 
 
 def gt_capture(index: int, trial: Trial, stop: threading.Event, stats: dict) -> None:
@@ -64,8 +74,9 @@ def main():
     ap.add_argument("--gt", type=int, default=None, help="the ground-truth camera's /dev/video index")
     ap.add_argument("--note", default="")
     a = ap.parse_args()
+    off0, rtt0 = clock_offset()
     trial = Trial(None, scenario="E1", object=a.object, speed=a.speed, rep=a.rep, backend="raw",
-                  setup=scene_config.describe(), note=a.note, **clock_offset())
+                  setup=scene_config.describe(), note=a.note, clock_offset=off0, clock_offset_rtt=rtt0)
     stop, stats = threading.Event(), {}
     gt = None
     if a.gt is not None:
@@ -85,8 +96,10 @@ def main():
     stop.set()
     if gt is not None:
         gt.join(5)
+    off1, rtt1 = clock_offset()                            # again at the end: the drift over the trial
     d415.fetch(trial.id, trial.dir / "d415")
-    trial.meta.update(record=st, **stats)
+    trial.meta.update(record=st, **stats, clock_offset=(off0 + off1) / 2, clock_offset_start=off0,
+                      clock_offset_end=off1, clock_offset_rtt=max(rtt0, rtt1))
     trial.write("meta.json", trial.meta)
     trial.close()
     print(trial.dir, st, stats)

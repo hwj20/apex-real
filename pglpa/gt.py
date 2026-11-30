@@ -17,6 +17,7 @@ from .perception.apriltag import AprilTagPerception
 from .sim.rollout import CONTACT_EPS
 
 GT_LAG = 0.0          # s from exposure to arrival: MEASURE for the chosen camera (a phone stopwatch filmed by it)
+FIT_WINDOW = 0.3     # s of sightings before an event that its sub-frame time is fitted to
 CAL = Path.home() / ".config" / "pglpa" / "gt_cam.json"
 
 
@@ -36,6 +37,18 @@ def tracks(gt_dir, objects, table, cal: dict | None = None) -> tuple[np.ndarray,
     return T, P, per
 
 
+def _fit(times, P, upto: int, window: float = FIT_WINDOW):
+    """The motion over the sightings up to index `upto` (the last FIT_WINDOW s): t -> (n, 3), a quadratic in time per
+    axis (linear with fewer than 5 sightings), or None with fewer than 3. Sub-frame event times come from it: at 30 fps
+    the frame grid alone puts a crossing anywhere in a 33 ms gap."""
+    k = np.flatnonzero(~np.isnan(P[:upto + 1, 0]) & (times[:upto + 1] >= times[upto] - window))
+    if len(k) < 3:
+        return None
+    t0 = times[upto]
+    C = [np.polyfit(times[k] - t0, P[k, a], 2 if len(k) >= 5 else 1) for a in range(3)]
+    return lambda t: np.column_stack([np.polyval(c, np.asarray(t) - t0) for c in C])
+
+
 def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:
     """outcome.json for the launched object obj: the first of its fall or contact, else none."""
     p = P[obj]
@@ -50,12 +63,14 @@ def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:
         # it left: the next sighting after its last one on the table is off it, or it is never seen again while
         # the recording goes on for at least half a second
         if (len(after) and not on[last + 1 + after[0]]) or (not len(after) and times[-1] - times[last] > 0.5):
-            if len(after):
-                j = last + 1 + after[0]
-                w = 0.5
-                t = times[last] + w * (times[j] - times[last]); pos = p[last] + w * (p[j] - p[last])
-            else:
-                t, pos = times[last], p[last]
+            # the crossing lies between the last sighting on the table and the next one: where the motion fitted to
+            # the sightings before it (smooth rolling; the fall after is not) carries the centre off the polygon
+            t1 = times[last + 1 + after[0]] if len(after) else times[last] + 0.1
+            f = _fit(times, p, last)
+            ts = np.arange(times[last], t1, 0.0005)
+            off = ~support.contains(f(ts)[:, :2]) if f is not None else np.ones(len(ts), bool)
+            t = float(ts[np.argmax(off)]) if off.any() else float(t1)
+            pos = f(np.array([t]))[0] if f is not None else p[last]
             events.append({"event": "fall", "t": float(t), "pos": pos.tolist()})
     for o2, q in P.items():
         if o2 == obj:
@@ -65,7 +80,18 @@ def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:
         hit = np.flatnonzero(both & (gap < CONTACT_EPS))
         if len(hit):
             k = hit[0]
-            events.append({"event": f"contact:{o2}", "t": float(times[k]), "pos": p[k].tolist()})
+            prev = np.flatnonzero(both[:k])
+            t, pos = float(times[k]), p[k]
+            if len(prev):                                  # between the last frame apart and the first touching
+                j = prev[-1]
+                fa, fb = _fit(times, p, j), _fit(times, q, j)
+                if fa is not None and fb is not None:
+                    ts = np.arange(times[j], times[k], 0.0005)
+                    g = np.linalg.norm(fa(ts)[:, :2] - fb(ts)[:, :2], axis=1) - radius[obj] - radius[o2]
+                    if (g < CONTACT_EPS).any():
+                        i = int(np.argmax(g < CONTACT_EPS))
+                        t, pos = float(ts[i]), fa(ts[i:i + 1])[0]
+            events.append({"event": f"contact:{o2}", "t": t, "pos": np.asarray(pos).tolist()})
     if not events:
         return {"event": "none", "t": None, "pos": None, "source": "gt_cam_auto"}
     return {**min(events, key=lambda e: e["t"]), "source": "gt_cam_auto", "all": events}
