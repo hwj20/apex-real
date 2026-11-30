@@ -120,4 +120,13 @@ On-Pi recording (E1): colour 30 Hz, depth 10 Hz, no drops, 7 MB/s. A 5 s recordi
 
 ## Not written yet
 
-`gaussian` v2 (trained 3DGS, render residual); the ground-truth camera's exposure lag (`gt.GT_LAG`); the learned graph-attention ablation.
+`gaussian` v2 (trained 3DGS, render residual); the ground-truth camera's exposure lag (`gt.GT_LAG`) and rolling-shutter readout.
+
+## TODO (decided, not now)
+
+- **Learned graph (GNN) — decided 11/29: keep the graph, do not train a GNN now.** The risk graph stays the hand-written score of Eq. 3 (`graph.py`): pairwise τ and d_min are exact geometry, w comes from the LLM, and its job is a cheap high-recall trigger whose false alarms Stage I removes; the pipeline stays training-free. Later (after 12/4, for Table IV's "learned graph attention" row):
+  - input the difference graph G(t+Δt) − G(t) as the draft says (relative velocity, τ, d_min, w per edge), not GGTP's static features (`~/GGTP`: temperature, energy source, position; distance and an LLM risk level per edge; Graphormer, focal loss, AI2-THOR scenes);
+  - train in simulation only: labels from MuJoCo do-nothing rollouts (does the edge lead to harm, and when), no real data, no per-scenario demonstrations; word the paper as "the core pipeline is training-free; the learned graph is trained only in simulation";
+  - give it a reason to exist: a multi-body chain scenario (a ball knocks a block into a cup) where the pairwise score misses and message passing should not; S1–S4 are single-mover, pairwise cases where it can at best tie Eq. 3;
+  - GPU on styx; one to two days for data and training.
+- **Naming (for the authors):** the title's "Physics-Grounded" reads as PG = Physics-Grounded, while the abstract expands PGLPA as Perception–Graph–Language–Physics–Action; and physics runs twice (Stage I before the language model, Stage II after), the acronym shows only the second.
