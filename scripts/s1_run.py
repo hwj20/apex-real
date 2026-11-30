@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pglpa import baselines, exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception             # noqa: E402
 from pglpa.sim import rollout                                        # noqa: E402
-from pglpa.timing import now                                         # noqa: E402
+from pglpa.timing import now, pi_to_ws, sync_pi                      # noqa: E402
 from pglpa.trial_log import Trial                                    # noqa: E402
 from pglpa.types import to_jsonable                                  # noqa: E402
 
@@ -78,11 +78,15 @@ def main():
         trial.append("exec.jsonl", {"t": now(), "recheck_p_null": p})
         return p >= stage1.ETA
 
+    off = sync_pi()                                    # the Pi stamps frames on its own clock (65 ms off on 11/29)
+    trial.meta["clock_offset"] = off
+    print(f"Pi clock offset {off * 1000:+.1f} ms", flush=True)
     print("GO: launch the object", flush=True)
     t_end = now() + a.seconds
     while now() < t_end:
         t_req = now()
         f = r.rgbdt(a.width)
+        f["t"] = pi_to_ws(f["t"])
         timing.append({"stage": "frame", "t0": t_req, "t1": now(), "dt": now() - t_req, "age": now() - f["t"]})
         trial.frame(f)
         t0 = now()

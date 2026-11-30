@@ -11,9 +11,50 @@ from contextlib import contextmanager
 
 
 def now() -> float:
-    """The workstation clock (wall time, s). The Pi stamps camera frames on its own clock; client.rgbdt() returns
-    that stamp, and hw.Robot keeps both on NTP time (checked by latency.py's clock-offset measurement)."""
+    """The workstation clock (wall time, s). The Pi stamps camera frames on its own clock: convert them with
+    pi_to_ws() (11/29: both on NTP, yet the Pi ran 65-67 ms behind)."""
     return time.time()
+
+
+PI_SSH = ["-o", "HostKeyAlias=xlerobot.local", "-o", "ConnectTimeout=5", "wanjing@192.168.50.210"]
+_pi_offset: float | None = None
+
+
+def pi_clock_offset(k: int = 40, fast: int = 8) -> tuple[float, float]:
+    """Pi minus workstation clock (s) and the round trip (s) it was measured with: k exchanges over ONE ssh
+    connection, the median offset of the `fast` quickest (a new ssh per exchange took 0.4-1 s: good to +-0.2 s)."""
+    import subprocess
+    p = subprocess.Popen(["ssh", *PI_SSH, 'python3 -u -c "import sys,time\nfor l in sys.stdin: '
+                          'print(repr(time.time()), flush=True)"'],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    ex = []
+    try:
+        for _ in range(k):
+            t0 = time.time()
+            p.stdin.write("x\n"); p.stdin.flush()
+            tp = float(p.stdout.readline())
+            t1 = time.time()
+            ex.append((t1 - t0, tp - (t0 + t1) / 2))
+            time.sleep(0.02)
+    finally:
+        p.stdin.close(); p.wait(5)
+    ex = sorted(ex[3:])[:fast]                      # the first exchanges pay the interpreter's start
+    offs = sorted(o for _, o in ex)
+    return offs[len(offs) // 2], ex[-1][0]
+
+
+def sync_pi() -> float:
+    """Measure the Pi's offset now (once per run, at start) and keep it for pi_to_ws(). -> the offset (s)."""
+    global _pi_offset
+    _pi_offset = pi_clock_offset()[0]
+    return _pi_offset
+
+
+def pi_to_ws(t_pi: float) -> float:
+    """A Pi time stamp on the workstation clock (sync_pi() first)."""
+    if _pi_offset is None:
+        raise RuntimeError("timing.sync_pi() first: the Pi's clock is not the workstation's")
+    return t_pi - _pi_offset
 
 
 class StageTimer:

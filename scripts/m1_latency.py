@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import graph, llm, skills, stage1, stage2              # noqa: E402
+from pglpa import graph, llm, skills, stage1, stage2, timing      # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception, ObjectSpec  # noqa: E402
 from pglpa.types import CollisionProxy, ObjectBelief, SceneBelief, SupportSurface  # noqa: E402
 
@@ -52,10 +52,12 @@ def main():
     out = {"when": time.strftime("%Y-%m-%d %H:%M:%S")}
     from xlerobot_api import client
     r = client.XLeRobot()
+    out["clock_offset"] = timing.sync_pi()
     # 1. frames: transfer time and age at arrival (the Pi stamps the colour exposure)
     dt, age, frames = [], [], []
     for _ in range(a.frames):
         t0 = time.time(); f = r.rgbdt(640); t1 = time.time()
+        f["t"] = timing.pi_to_ws(f["t"])                 # 11/29: the Pi's clock is 65 ms behind despite NTP
         dt.append(t1 - t0); age.append(t1 - f["t"]); frames.append(f)
     out["frame_request"] = stats(dt)
     out["frame_age_at_arrival"] = stats(age)
