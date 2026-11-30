@@ -60,6 +60,52 @@ class ColorSpec:
     protected: bool = False
 
 
+def refine(gray: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """A tag's 4 corners from its black square's edges: along each edge, the sub-pixel step of the intensity across
+    it, a line through those, the corners where adjacent lines meet. 11/29: SUBPIX corners on a 52 px tag left a scale
+    bias (tag 0 -> 1 at 1.1 m read 11.7 mm long); the inner cells sit within its window. The profile stays inside
+    the border cell (a tag36h11 square is 8 cells wide). (4, 2) -> (4, 2); q unchanged where an edge has no clear
+    step."""
+    q = np.asarray(q, float)
+    side = np.mean(np.linalg.norm(q - np.roll(q, -1, 0), axis=1))
+    half = float(np.clip(0.45 * side / 8, 1.0, 3.0))
+    o = np.arange(-half, half + 1e-9, 0.25)
+    centre, lines = q.mean(0), []
+    img = gray.astype(np.float32)
+    for k in range(4):
+        a, b = q[k], q[(k + 1) % 4]
+        d = (b - a) / np.linalg.norm(b - a)
+        n = np.array([-d[1], d[0]])
+        if n @ ((a + b) / 2 - centre) < 0:
+            n = -n                                         # outward: black inside, white outside
+        pts = []
+        for t in np.linspace(0.15, 0.85, 15):
+            p = a + t * (b - a)
+            xy = (p[None] + o[:, None] * n).astype(np.float32)
+            prof = cv2.remap(img, xy[:, 0:1], xy[:, 1:2], cv2.INTER_LINEAR).ravel()
+            g = np.diff(prof)                                # rises from black to white
+            j = int(np.argmax(g))
+            if g[j] <= 0 or j == 0 or j == len(g) - 1:
+                continue
+            den = g[j - 1] - 2 * g[j] + g[j + 1]
+            sub = 0.5 * (g[j - 1] - g[j + 1]) / den if den != 0 else 0.0
+            pts.append(p + (o[j] + 0.125 + 0.25 * sub) * n)   # the step between samples j and j+1
+        if len(pts) < 5:
+            return q
+        vx, vy, x0, y0 = cv2.fitLine(np.array(pts, np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        lines.append((np.array([x0, y0]), np.array([vx, vy])))
+    out = []
+    for k in range(4):                                     # corner k = edge k-1 meets edge k
+        (p1, d1), (p2, d2) = lines[k - 1], lines[k]
+        A = np.column_stack([d1, -d2])
+        if abs(np.linalg.det(A)) < 1e-6:
+            return q
+        s_ = np.linalg.solve(A, p2 - p1)
+        out.append(p1 + s_[0] * d1)
+    out = np.array(out)
+    return out if np.abs(out - q).max() < 2.0 else q        # a step elsewhere (glare, a neighbour): keep q
+
+
 @dataclass
 class TableSpec:
     tag_size: float = 0.08                       # m
@@ -67,7 +113,10 @@ class TableSpec:
     # the corner tags' centres in W, measured once with a tape (x along tag 0 -> tag 1). With them W is as good as
     # the tape and every frame's camera pose is one PnP over all visible corners; without them W is estimated
     # from the first frame's tag centres, about 3 % off in scale (single-tag PnP distances, 11/27 synthetic test).
-    corners_W: dict | None = None                # {0: (0, 0), 1: (L, 0), 2: (L, D), 3: (0, D)}
+    corners_W: dict | None = None                # {0: (0, 0), 1: (L, 0), 2: (L, D), 3: (0, D)}; (x, y, yaw deg) from
+    #                                              scripts/table_survey.py (11/29: the cameras measure them, no tape)
+    support_W: list | None = None                # the table top's outline in W [(x, y), ...] (survey); else the
+    #                                              corner tags pushed out by edge_offset
 
 
 @dataclass
@@ -112,7 +161,7 @@ class AprilTagPerception:
     def __init__(self, objects: dict[int, ObjectSpec], table: TableSpec = TableSpec(), dist=None):
         self.objects, self.table = objects, table
         prm = cv2.aruco.DetectorParameters()
-        prm.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX   # contour corners sit ~0.5 px off: 3-5 % range
+        prm.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX   # detection; corners then by edge lines (refine)
         self.det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(DICT), prm)
         self.dist = np.zeros(5) if dist is None else np.asarray(dist, float)
         self.filters: dict[int, CVFilter] = {}
@@ -143,6 +192,7 @@ class AprilTagPerception:
             return out
         for c, i in zip(corners, ids.ravel()):
             i = int(i)
+            c = np.asarray([refine(gray, c[0])])
             if i in TABLE_IDS:
                 out[i] = self._tag_pose(c[0], self.table.tag_size, K)
             elif i in self.objects:
@@ -160,11 +210,16 @@ class AprilTagPerception:
         more. Fixed after the first time (the table does not move); later frames only locate the camera."""
         if self.table.corners_W is not None:            # measured: W is the tape's
             for i in TABLE_IDS:
-                self.corner_W[i] = np.array([*self.table.corners_W[i], 0.0])
-                self.R_WT[i] = np.eye(3)                 # laid square to the edges, +x along tag 0 -> tag 1
-            Cw = np.array([self.table.corners_W[i] for i in TABLE_IDS], float)
-            centre = Cw.mean(0)
-            self.support = SupportSurface("table", Cw + self.table.edge_offset * np.sign(Cw - centre), 0.0)
+                c = self.table.corners_W[i]
+                self.corner_W[i] = np.array([c[0], c[1], 0.0])
+                a = np.radians(c[2]) if len(c) > 2 else 0.0   # surveyed yaw; a taped map assumes square to the edges
+                self.R_WT[i] = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+            if self.table.support_W is not None:
+                self.support = SupportSurface("table", np.asarray(self.table.support_W, float), 0.0)
+            else:
+                Cw = np.array([self.table.corners_W[i][:2] for i in TABLE_IDS], float)
+                centre = Cw.mean(0)
+                self.support = SupportSurface("table", Cw + self.table.edge_offset * np.sign(Cw - centre), 0.0)
             return
         if not (0 in tags and 1 in tags and len([i for i in TABLE_IDS if i in tags]) >= 3):
             return

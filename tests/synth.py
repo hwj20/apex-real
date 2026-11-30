@@ -21,8 +21,10 @@ def look_at(eye, at) -> np.ndarray:
     return T
 
 
-def render_tag(img, T_CT, tag_id, size):
-    """Draw the tag into img by the homography of its square under pose T_CT (camera from tag)."""
+def render_tag(img, T_CT, tag_id, size, ss: int = 4):
+    """Draw the tag into img by the homography of its square under pose T_CT (camera from tag), rendered at ss x the
+    resolution and area-averaged down, as a camera integrates over its pixels (11/29: a plain warp leaves jagged
+    edges whose 0.3-0.6 px corner errors are the renderer's, not the detector's)."""
     px, pad = 400, 60
     m = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(DICT), tag_id, px, borderBits=1)
     src = cv2.copyMakeBorder(m, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
@@ -30,11 +32,18 @@ def render_tag(img, T_CT, tag_id, size):
     obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]])
     P = (T_CT[:3, :3] @ obj.T).T + T_CT[:3, 3]
     uv = (K @ P.T).T; uv = uv[:, :2] / uv[:, 2:]
-    S = np.float32([[0, 0], [src.shape[1], 0], [src.shape[1], src.shape[0]], [0, src.shape[0]]])
+    uv = (uv + 0.5) * ss - 0.5                         # pixel centres of the ss x image
+    S = np.float32([[-0.5, -0.5], [src.shape[1] - 0.5, -0.5], [src.shape[1] - 0.5, src.shape[0] - 0.5],
+                    [-0.5, src.shape[0] - 0.5]])
     Hm = cv2.getPerspectiveTransform(S, uv.astype(np.float32))
-    warped = cv2.warpPerspective(src, Hm, (img.shape[1], img.shape[0]), borderValue=0, flags=cv2.INTER_LINEAR)
-    mask = cv2.warpPerspective(np.full_like(src, 255), Hm, (img.shape[1], img.shape[0])) > 0
-    img[mask] = warped[mask][:, None] if img.ndim == 3 else warped[mask]
+    big = (img.shape[1] * ss, img.shape[0] * ss)
+    warped = cv2.warpPerspective(src.astype(np.float32), Hm, big, borderValue=0, flags=cv2.INTER_LINEAR)
+    mask = cv2.warpPerspective(np.ones(src.shape, np.float32), Hm, big, flags=cv2.INTER_LINEAR)
+    small = (img.shape[1], img.shape[0])
+    warped, mask = cv2.resize(warped, small, interpolation=cv2.INTER_AREA), cv2.resize(mask, small, interpolation=cv2.INTER_AREA)
+    if img.ndim == 3:
+        warped, mask = warped[..., None], mask[..., None]
+    img[:] = np.clip(img * (1 - mask) + warped * mask, 0, 255).astype(img.dtype)
 
 
 def colour(T_WC) -> np.ndarray:

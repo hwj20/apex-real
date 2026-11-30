@@ -182,3 +182,29 @@ def test_depth_cluster_finds_a_ball_and_a_box():
     assert set(kinds) == {"sphere", "box"}, [(o.geom, o.p) for o in b.objects]
     assert np.linalg.norm(kinds["sphere"].p - ball) < 0.015
     assert np.linalg.norm(kinds["box"].p[:2] - [0.325, 0.375]) < 0.015
+
+
+def test_survey_finds_the_corner_tags_without_a_tape():
+    import synth
+    """Corner tags at unknown places and yaws, three head views: the joint fit puts them within 3 mm / 0.5 deg."""
+    from pglpa.perception import survey
+    from pglpa.perception.apriltag import AprilTagPerception, TableSpec
+    truth = {0: (0.0, 0.0, 0.0), 1: (1.1, 0.0, 0.05), 2: (1.08, 0.72, -0.08), 3: (-0.02, 0.7, 0.1)}
+    per = AprilTagPerception({}, TableSpec(0.08, 0.06))
+    views = []
+    for eye in ((0.55, -1.0, 1.0), (0.2, -1.1, 0.9), (0.9, -0.95, 1.1)):
+        T_WC = synth.look_at(eye, (0.55, 0.35, 0.0))
+        img = np.full((synth.H, synth.W, 3), 128, np.uint8)
+        for i, (x, y, a) in truth.items():
+            M = np.eye(4); M[:3, :3] = survey._yaw(a); M[:3, 3] = [x, y, 0]
+            synth.render_tag(img, np.linalg.inv(T_WC) @ M, i, synth.TAG)
+        pix = {}
+        per.detect(img, synth.K, pix)
+        views.append({"K": synth.K, "pix": pix})
+    out = survey.corners(views, synth.TAG)
+    th = np.arctan2(truth[1][1], truth[1][0])           # W: x along tag 0 -> tag 1
+    for i, (x, y, a) in truth.items():
+        p = survey._yaw(-th)[:2, :2] @ [x, y]
+        got = out["tags"][i]
+        assert np.hypot(got[0] - p[0], got[1] - p[1]) < 0.003, (i, got, p)
+        assert abs(np.degrees(got[2] - (a - th))) < 0.5
