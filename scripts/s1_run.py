@@ -36,7 +36,8 @@ def screen_record(scr) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--object", required=True)
-    ap.add_argument("--speed", choices=("short", "mid", "long"), required=True)
+    ap.add_argument("--speed", choices=("short", "mid", "long", "push"), required=True,
+                    help="ramp slot, or push = launched by hand (the speed is measured by the GT camera)")
     ap.add_argument("--rep", type=int, required=True)
     ap.add_argument("--method", default="pglpa_stage1",
                     choices=("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct"))

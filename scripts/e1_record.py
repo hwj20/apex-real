@@ -45,7 +45,8 @@ def gt_capture(index: int, trial: Trial, stop: threading.Event, stats: dict) -> 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--object", required=True)
-    ap.add_argument("--speed", choices=("short", "mid", "long"), required=True)
+    ap.add_argument("--speed", choices=("short", "mid", "long", "push"), required=True,
+                    help="ramp slot, or push = launched by hand (the speed is measured by the GT camera)")
     ap.add_argument("--rep", type=int, required=True)
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--gt", type=int, default=None, help="the ground-truth camera's /dev/video index")
