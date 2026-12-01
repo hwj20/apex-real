@@ -19,6 +19,20 @@ from .sim.rollout import CONTACT_EPS
 GT_LAG = 0.0          # s from exposure to arrival: MEASURE for the chosen camera (a phone stopwatch filmed by it)
 FIT_WINDOW = 0.3     # s of sightings before an event that its sub-frame time is fitted to
 CAL = Path.home() / ".config" / "pglpa" / "gt_cam.json"
+SIZE = (1280, 720)    # the calibration and every recording use this one mode (both webcams: 30 fps here)
+EXPOSURE = 50         # V4L2 exposure_time_absolute, 100 us units: 5 ms, short enough that a rolling object stays sharp
+
+
+def open_cam(dev: int, exposure: int | None = EXPOSURE) -> cv2.VideoCapture:
+    """The ground-truth webcam in its one mode (12/1: the Anker C200 on its tripod, /dev/video0; the C920 also works)."""
+    cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, SIZE[0]); cap.set(cv2.CAP_PROP_FRAME_HEIGHT, SIZE[1])
+    cap.set(cv2.CAP_PROP_FPS, 30)
+    if exposure is not None:
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)                     # 1 = manual on V4L2
+        cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
+    return cap
 
 
 def tracks(gt_dir, objects, table, cal: dict | None = None) -> tuple[np.ndarray, dict, AprilTagPerception]:

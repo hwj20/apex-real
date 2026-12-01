@@ -18,7 +18,7 @@
 2. **【你】** 把 C920（/dev/video2）架在桌子正上方，镜头朝下，要拍到整个桌面和所有桌沿，固定死。桌面打光要亮。
 3. **曝光**（我来）：关掉自动曝光，手动设到约 5 ms；画面太暗就请你加灯。
 4. **标定 C920**：**【你】** 拿着 ChArUco 板在画面里换 25 个姿态（倾斜、远近、四个角都要覆盖）。
-   `$PY scripts/calib_cam.py --dev 2`
+   `$PY scripts/calib_cam.py --dev 0`
 5. **GT_LAG 和滚动快门**（约 10 分钟）：**【你】** 手机开毫秒秒表，放在 C920 画面里，同时用手机慢动作拍下 C920 的预览画面。我对比两边的时间，得出两个数：
    - `gt.GT_LAG`：从曝光到图像送达工作站的固定延迟；
    - 读出时间：滚动快门从画面顶到底扫一遍要多久。
@@ -33,7 +33,7 @@
 ## 3. M1：延迟（约 20 分钟；用斜坡再加 25 分钟）
 1. **手臂延迟**：**【你】** 在旁边看着。`$PY scripts/m1_latency.py --arm`
 2. **（只有用斜坡时才做）斜坡三档速度标定**：用手推就跳过这一步，速度靠真值相机测。挡片分别放在三个卡槽位置，每档空放 5 次，录下真值：
-   `$PY scripts/e1_record.py --object "<物体>" --speed short|mid|long --rep 0 --gt 2 --note calib`
+   `$PY scripts/e1_record.py --object "<物体>" --speed short|mid|long --rep 0 --gt 0 --note calib`
    然后 `$PY scripts/e1_label.py ~/pglpa_trials/trial_*`
    - 看每档到达桌沿的时间和标准差，选定三档的卡槽位置，记进 `scene_config`。
    - 如果最快那档的 τ 短于端到端延迟（约 2 s），就换慢一点的卡槽。
@@ -42,7 +42,7 @@
 ## 4. E1：1 个物体 × 30 次发射（约 1 小时）
 **用手推（斜坡没打完时的默认做法）**：听到 "go" 后，从桌子另一侧把物体（瓶子横放，或者小球）朝桌沿推一下，推完手马上离开画面。轻、中、重各推约 10 次，让掉下桌的时间 τ 覆盖 1–4 s。参数用 `--speed push`，分析时按真值相机测到的 τ 分组，不按档位分。
 **用斜坡**：**【你】** 把物体放上斜坡 → 我启动录制 → 听到 "go" 后提起挡片 → 物体掉下桌或停住 → **【你】** 把物体放回去。
-- `$PY scripts/e1_record.py --object "<物体>" --speed push --rep 1 --gt 2`（斜坡就写 short/mid/long）
+- `$PY scripts/e1_record.py --object "<物体>" --speed push --rep 1 --gt 0`（斜坡就写 short/mid/long）
 - 机器人全程不动。录像在 Pi 本地落盘，录完自动拷回工作站，开始和结束各对一次时。
 - 我在后台标注和回放，你接着发下一次：
   - `$PY scripts/e1_label.py ~/pglpa_trials/trial_*`

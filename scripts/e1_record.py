@@ -22,16 +22,14 @@ import cv2
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import d415, scene_config, timing                     # noqa: E402
+from pglpa import d415, gt, scene_config, timing                     # noqa: E402
 from pglpa.trial_log import Trial                         # noqa: E402
 
 API = "http://127.0.0.1:8766"
 
 
 def gt_capture(index: int, trial: Trial, stop: threading.Event, stats: dict) -> None:
-    cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FPS, 60)
+    cap = gt.open_cam(index)
     n, t0 = 0, time.time()
     while not stop.is_set():
         ok, img = cap.read()

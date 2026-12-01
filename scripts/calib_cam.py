@@ -1,6 +1,6 @@
 """Intrinsics of the ground-truth camera from the ChArUco sheet (print/charuco_gt_calib.pdf), M0.
 
-    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/calib_cam.py --dev 2 [--square 0.025] [--views 25]
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/calib_cam.py --dev 0 [--square 0.025] [--views 25]
 
 Hold the sheet in front of the camera and move it around (tilted, near, far, in the corners); a view is kept
 every 0.7 s when at least 30 corners are seen. -> ~/.config/pglpa/gt_cam.json {K, dist, size, rms}.
@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pglpa import gt
 from pglpa.calib import charuco                          # noqa: E402
 
 OUT = Path.home() / ".config" / "pglpa" / "gt_cam.json"
@@ -27,15 +28,10 @@ def main():
     ap.add_argument("--dev", type=int, required=True)
     ap.add_argument("--square", type=float, default=charuco.SQUARE)
     ap.add_argument("--views", type=int, default=25)
-    ap.add_argument("--width", type=int, default=1280)
-    ap.add_argument("--height", type=int, default=720)
     a = ap.parse_args()
     b = charuco.board(a.square)
     det = cv2.aruco.CharucoDetector(b)
-    cap = cv2.VideoCapture(a.dev, cv2.CAP_V4L2)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, a.width); cap.set(cv2.CAP_PROP_FRAME_HEIGHT, a.height)
-    cap.set(cv2.CAP_PROP_FPS, 60)
+    cap = gt.open_cam(a.dev)
     obj, img, last, size = [], [], 0.0, None
     t0, n = time.time(), 0
     while len(obj) < a.views:
