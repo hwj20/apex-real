@@ -11,8 +11,9 @@ from .types import CollisionProxy
 
 # MEASURE: the corner tags' centres (tag 0 at the origin, x along tag 0 -> tag 1), and from a tag centre out to the
 # table's edges. Printed corner tags are 80 mm (print/pglpa_tags.pdf page 1).
-TABLE = TableSpec(tag_size=0.08, edge_offset=0.06,
-                  corners_W={0: (0.0, 0.0), 1: (1.2, 0.0), 2: (1.2, 0.6), 3: (0.0, 0.6)})
+TABLE = TableSpec(tag_size=0.08, edge_offset=0.06,      # 12/1 survey: head x4 + C200 x3, rms 0.98 px (table_survey_1201_140219)
+                  corners_W={0: (0.0, 0.0, 1.84), 1: (0.4117, -0.0, -2.46), 2: (-0.005, -0.2301, -3.56), 3: (0.4058, -0.2416, -3.23)},
+                  support_W=[[0.9918, -0.0756], [0.6522, 0.2299], [-0.0448, 0.296], [-0.0463, 0.2962], [-0.3737, 0.1295], [-0.4033, 0.1067], [-0.4044, 0.1057], [-0.4114, 0.0736], [-0.3281, -0.082], [-0.2885, -0.1554], [-0.2229, -0.2751], [-0.2228, -0.2753], [-0.2141, -0.2762], [-0.2079, -0.2769], [-0.2067, -0.277], [-0.145, -0.2804], [0.3198, -0.3024], [0.7576, -0.3046], [0.7605, -0.3029], [0.7854, -0.2792], [0.8599, -0.2064], [0.9069, -0.1603], [0.9454, -0.1224], [0.9888, -0.0795]])
 
 # tag id -> object. Object tags are 30 mm on the sheet (page 2); 40 mm reads more reliably at the far end of the
 # table (11/27 synthetic: a 40 mm tag 1.4 m away was missed at 1280x720). The object's origin is its proxy's

@@ -20,7 +20,8 @@ GT_LAG = 0.0          # s from exposure to arrival: MEASURE for the chosen camer
 FIT_WINDOW = 0.3     # s of sightings before an event that its sub-frame time is fitted to
 CAL = Path.home() / ".config" / "pglpa" / "gt_cam.json"
 SIZE = (1280, 720)    # the calibration and every recording use this one mode (both webcams: 30 fps here)
-EXPOSURE = 50         # V4L2 exposure_time_absolute, 100 us units: 5 ms, short enough that a rolling object stays sharp
+EXPOSURE = 100        # V4L2 exposure_time_absolute, 100 us units: 10 ms. 12/1, C200: at 5 ms the gain noise lost 3 of the 4
+                      # corner tags; at 10 ms all 4 in every frame. Blur is symmetric, the centroid stays mid-exposure
 
 
 def open_cam(dev: int, exposure: int | None = EXPOSURE) -> cv2.VideoCapture:
@@ -48,6 +49,66 @@ def tracks(gt_dir, objects, table, cal: dict | None = None) -> tuple[np.ndarray,
         per.update({"bgr": cv2.imread(str(f)), "K": K, "t": T[k]})
         for i, M in per.raw.items():
             P[bid(i)][k] = M[:3, 3]
+    return T, P, per
+
+
+def rolling_height(geom) -> float:
+    """The centre's height of a launched object at rest on the table: a ball or a bottle rolls on its round side
+    (radius), a box slides on its bottom (half height)."""
+    return float(geom.size[0]) if geom.kind in ("sphere", "cylinder") else float(geom.size[2])
+
+
+def blob_track(gt_dir, table, h: float, cal: dict | None = None, gate: float = 0.08):
+    """Markerless ground truth for the one launched object (12/1): the overhead camera sees the corner tags, but an
+    object tag 30 mm across is ~15 px there and side-on, so the object is found as what differs from the trial's
+    median frame instead. Its blob centroid's ray meets the plane z = h. The track is followed BACKWARD from the
+    last frame it is seen in: by then the hand that pushed it has left, so the blob nearest the previous position is
+    the object; following stops where it jumps more than `gate` m in a frame (the hand, at the start).
+    -> (times, (T, 3) positions with NaN where unseen, the perception holding the table and T_WC)."""
+    cal = cal or json.loads(CAL.read_text())
+    K, dist = np.array(cal["K"], float), np.array(cal["dist"], float)
+    per = AprilTagPerception({}, table, dist=dist)
+    files = sorted(Path(gt_dir).glob("*.jpg"), key=lambda p: float(p.stem))
+    T = np.array([float(p.stem) - GT_LAG for p in files])
+    grays = [cv2.GaussianBlur(cv2.imread(str(f), cv2.IMREAD_GRAYSCALE), (5, 5), 0) for f in files]
+    poses = []                                             # the camera is fixed: one pose, the median over frames
+    for k in range(0, len(files), max(1, len(files) // 20)):
+        per.update({"bgr": cv2.imread(str(files[k])), "K": K, "t": T[k]})
+        if per.T_WC is not None:
+            poses.append(per.T_WC.copy())
+    if not poses or per.support is None:
+        raise ValueError("the camera saw no table frame")
+    o = np.median([P[:3, 3] for P in poses], axis=0)
+    per.T_WC = min(poses, key=lambda P: np.linalg.norm(P[:3, 3] - o))
+    T_CW = np.linalg.inv(per.T_WC)
+    poly = np.c_[per.support.polygon, np.zeros(len(per.support.polygon))]
+    uv, _ = cv2.projectPoints(poly, cv2.Rodrigues(T_CW[:3, :3])[0], T_CW[:3, 3], K, dist)
+    mask = np.zeros(grays[0].shape, np.uint8)
+    cv2.fillPoly(mask, [uv.reshape(-1, 2).astype(np.int32)], 255)
+    mask = cv2.dilate(mask, np.ones((31, 31), np.uint8))          # an object at the edge overhangs it in the image
+    bg = np.median(np.stack(grays[::max(1, len(grays) // 60)]), axis=0).astype(np.uint8)
+    cands = []
+    for g in grays:
+        m = ((cv2.absdiff(g, bg) > 25) & (mask > 0)).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        n, _, st, cen = cv2.connectedComponentsWithStats(m)
+        cands.append([per._cast(cen[i], h, K) for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= 80])
+    P = np.full((len(files), 3), np.nan)
+    last = max((k for k, c in enumerate(cands) if c), default=None)
+    if last is None:
+        return T, P, per
+    prev = None
+    for k in range(last, -1, -1):
+        c = cands[k]
+        if not c:
+            continue
+        if prev is None:                                   # the last sighting: off the table if one is (it fell)
+            p = next((q for q in c if not per.support.contains(q[None, :2])[0]), c[0])
+        else:
+            p = min(c, key=lambda q: np.linalg.norm(q[:2] - prev[:2]))
+            if np.linalg.norm(p[:2] - prev[:2]) > gate * max(1, round((T[kp] - T[k]) * 30)):
+                break
+        P[k], prev, kp = p, p, k
     return T, P, per
 
 

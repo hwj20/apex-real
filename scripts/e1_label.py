@@ -29,9 +29,12 @@ def main():
             print(d.name, "has an operator outcome; skipped"); continue
         meta = json.loads((d / "meta.json").read_text())
         obj = scene_config.id_of(meta["object"])
-        T, P, per = gt.tracks(d / "gt_cam", scene_config.OBJECTS, scene_config.TABLE)
-        if per.support is None:
-            print(d.name, "the overhead camera saw no table frame"); continue
+        spec = next(s for s in scene_config.OBJECTS.values() if s.label == meta["object"])
+        try:                                               # markerless: the object found by what moved (12/1)
+            T, p, per = gt.blob_track(d / "gt_cam", scene_config.TABLE, gt.rolling_height(spec.geom))
+        except ValueError as e:
+            print(d.name, e); continue
+        P = {obj: p}
         rad = {scene_config.body_id(i): s.geom.radius_xy() for i, s in scene_config.OBJECTS.items()}
         res = gt.label(T, P, obj, per.support, rad)
         res["seen_frac"] = float(np.mean(~np.isnan(P[obj][:, 0])))

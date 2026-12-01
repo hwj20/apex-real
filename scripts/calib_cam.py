@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from pglpa import gt
 from pglpa.calib import charuco                          # noqa: E402
 
 OUT = Path.home() / ".config" / "pglpa" / "gt_cam.json"
+VIEWS = Path.home() / "pglpa_trials" / f"calib_views_{time.strftime('%m%d_%H%M%S')}"
 
 
 def main():
@@ -47,7 +49,11 @@ def main():
             continue
         o, i = b.matchImagePoints(cc, ci)
         obj.append(o); img.append(i); last = time.time()
+        VIEWS.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(VIEWS / f"{len(obj):02d}.jpg"), f)                # kept, to recalibrate without the board
         print(f"view {len(obj)}/{a.views}: {len(ci)} corners", flush=True)
+        if len(obj) % 5 == 0:                                            # the person holding the board hears it
+            subprocess.Popen([str(Path.home() / "xlr" / "say.sh"), str(len(obj))])
     fps = n / (time.time() - t0)
     cap.release()
     rms, K, dist, _, _ = cv2.calibrateCamera(obj, img, size, None, None)

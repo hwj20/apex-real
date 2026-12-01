@@ -30,6 +30,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heads", help='head poses "pan,tilt;..." (moves the head)')
     ap.add_argument("--per", type=int, default=3, help="frames per head pose")
+    ap.add_argument("--gt", type=int, default=None, help="also the ground-truth webcam (its /dev/video index, "
+                    "calibrated): its views join the fit, corners undistorted with its intrinsics")
     a = ap.parse_args()
     from xlerobot_api import client
     r = client.XLeRobot()
@@ -49,6 +51,25 @@ def main():
             if 0 in seen and len(seen) >= 2:
                 frames.append(f)
                 views.append({"K": np.asarray(f["K"], float), "pix": {i: pix[i] for i in seen}})
+    if a.gt is not None:                                           # 12/1: tags the head cannot see (its own wrist)
+        import json as _j
+        from pglpa import gt
+        cal = _j.loads(gt.CAL.read_text())
+        Kg, dg = np.asarray(cal["K"], float), np.asarray(cal["dist"], float)
+        cap = gt.open_cam(a.gt)
+        for _ in range(45):                                        # 1.5 s: its exposure and gain settle
+            cap.read()
+        for _ in range(a.per):
+            ok, img = cap.read()
+            pix = {}
+            per.detect(img, Kg, pix)
+            seen = sorted(i for i in pix if i in survey.TABLE_IDS)
+            print(f"gt camera {a.gt}: corner tags {seen}")
+            if 0 in seen and len(seen) >= 2:
+                und = {i: cv2.undistortPoints(np.asarray(pix[i], np.float64).reshape(-1, 1, 2), Kg, dg, P=Kg).reshape(-1, 2)
+                       for i in seen}
+                views.append({"K": Kg, "pix": und})
+        cap.release()
     if not views:
         print("no view saw tag 0 and another corner tag"); return 1
     res = survey.corners(views, scene_config.TABLE.tag_size)
