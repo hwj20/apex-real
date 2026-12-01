@@ -57,6 +57,9 @@ class PGLPA:
         if scr.p_null < stage1.ETA:
             return StepResult(Decision(False, f"do nothing: harm in {scr.p_null:.0%} of futures", None,
                                        path="dismiss_stage1"), None, sub, scr, timing=T.records)
+        if not scr.candidates:                        # nothing the robot can reach: asking the LLM only loses time
+            return StepResult(Decision(False, "no reachable action", None, path="dismiss_stage1"), None, sub, scr,
+                              timing=T.records)
         viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates)]
         if self.reflex and viable and max(o.time_margin for _, _, o in viable) < LLM_EXPECTED:
             clean = [v for v in viable if not v[2].side_effects] or viable

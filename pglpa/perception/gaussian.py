@@ -491,6 +491,13 @@ def _sub(n: int, *A):
     return tuple(a[i] for a in A)
 
 
+# The motion model's acceleration noise. 12/1, a can pushed on the real table rolled at a steady ~0.1 m/s, but with
+# the tag filter's 2 m/s^2 its velocity's sd came out 0.09-0.14 m/s, larger than the speed: rollouts sampled from it
+# saw harm in 12-25 % of futures and PGLPA never acted. A released object rolls or slides with |a| well under
+# 0.3 m/s^2; the push itself (the hand) is over before a prediction matters.
+Q_ACC = 0.3
+
+
 class GaussianPerception:
     needs_depth = True
 
@@ -525,7 +532,7 @@ class GaussianPerception:
         return self.belief(t)
 
     def _accept(self, k, T, rms, t):
-        f = self.filters.setdefault(k, CVFilter())
+        f = self.filters.setdefault(k, CVFilter(q_acc=Q_ACC))
         f.r_pos = max(rms, NOISE_MIN)
         f.update(T[:3, 3], T[:3, :3], t)
         self.R[k], self.rms[k], self.last[k] = T[:3, :3], rms, T

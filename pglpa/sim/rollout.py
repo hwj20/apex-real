@@ -76,6 +76,12 @@ def _geom_xml(o: ObjectBelief, name: str) -> str:
 PARK = (0.0, 0.0, 50.0)     # where a variant's unused robot bodies wait, far from everything
 
 
+# Rolling resistance (MuJoCo's third friction, a length): 12/1, a can pushed on the lab table kept ~0.1 m/s over 0.17 m
+# for 2 s (deceleration < 0.02 m/s^2, so under 6e-5 m at r 3 cm). The 2e-4 used before stopped the same can in 8 cm
+# in every rollout, and a slow can heading off the edge read as harmless (harm in 12-25 % of futures).
+ROLL = 3e-5
+
+
 def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = ()) -> str:
     """robot: every distinct robot body any variant uses (by name); they start parked."""
     s = belief.supports[0]
@@ -83,9 +89,9 @@ def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
     c, h = (lo + hi) / 2, (hi - lo) / 2
     th = 0.015
     parts = [f'<mujoco model="pglpa"><option timestep="{DT}" integrator="Euler" cone="pyramidal"/>',
-             '<default><geom friction="0.5 0.005 0.0002" solref="0.01 1"/></default><worldbody>',
+             '<default><geom friction="0.5 0.005 {ROLL}" solref="0.01 1"/></default><worldbody>'.format(ROLL=ROLL),
              f'<geom name="floor" type="plane" pos="0 0 {-TABLE_H}" size="20 20 0.1"/>',
-             f'<geom name="table" type="box" pos="{c[0]} {c[1]} {-th}" size="{h[0]} {h[1]} {th}" friction="0.5 0.005 0.0002"/>']
+             f'<geom name="table" type="box" pos="{c[0]} {c[1]} {-th}" size="{h[0]} {h[1]} {th}" friction="0.5 0.005 {ROLL}"/>']
     for o in belief.objects:
         p = o.p
         q = _quat(o.T_WO[:3, :3])
