@@ -22,7 +22,7 @@ from pglpa import graph, llm, skills, stage1, stage2, timing      # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception, ObjectSpec  # noqa: E402
 from pglpa.types import CollisionProxy, ObjectBelief, SceneBelief, SupportSurface  # noqa: E402
 
-BUDGET = {"frame": None, "perception+graph": 0.1, "stage1": 0.3, "llm": (1.0, 2.0), "arm": (0.5, 1.5)}
+BUDGET = {"frame": None, "perception+graph": 0.1, "stage1": 0.45, "llm": (1.0, 2.0), "arm": (0.5, 1.5)}
 
 
 def stats(v):

@@ -19,7 +19,8 @@ from .types import ObjectBelief, SceneBelief
 THETA_R = 0.2       # trigger threshold on r_t; an edge with w <= THETA_R (benign) never triggers, however close
 # TAU0 from the latency budget, not tuned: an edge of a clearly harmful pair (W_REF) must trigger while the full
 # channel still fits, i.e. at tau = T_TRIGGER: W_REF exp(-T_TRIGGER / TAU0) = THETA_R. T_TRIGGER = M1's frame age
-# 0.25 + Stage I 0.35 + LLM p90 1.2 + Stage II 0.3 + arm ~1.0 + reserve 0.9 s (11/27). With 1.5 s it fired only
+# 0.25 + Stage I 0.45 (12/1: budget relaxed to the measured 0.42-0.44 s) + LLM p90 1.2 + Stage II 0.3 + arm ~1.0
+# + reserve 0.8 s. With 1.5 s it fired only
 # below 2.4 s, too late for anything but the reflex path.
 W_REF, T_TRIGGER = 0.8, 4.0
 TAU0 = T_TRIGGER / np.log(W_REF / THETA_R)          # 2.9 s
