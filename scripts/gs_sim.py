@@ -94,13 +94,19 @@ def main():
     ren = mujoco.Renderer(m, Hh, Ww)
     vw = cv2.VideoWriter(str(out.with_suffix(".mp4")), cv2.VideoWriter_fourcc(*"mp4v"), 30, (Ww, Hh))
     frames, t_end = [], 1.6
+    names = [f.stem for f in sorted(objdir.glob("*.npz"))]
+    pos0 = np.array([d.body(n).xpos.copy() for n in names])
+    track = []                                           # per drawn frame: every body's (pos, quat wxyz) in W
     while d.time < t_end:
         mujoco.mj_step(m, d)
         if len(frames) < int(d.time * 30):
             ren.update_scene(d, camera="head"); img = cv2.cvtColor(ren.render(), cv2.COLOR_RGB2BGR)
             cv2.putText(img, f"MuJoCo, 3DGS meshes  t = {d.time:.2f} s", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
             vw.write(img); frames.append(img)
+            track.append([np.r_[d.body(n).xpos, d.body(n).xquat] for n in names])
     vw.release(); ren.close()
+    np.savez(out.with_suffix(".poses.npz"), names=np.array(names), pos0=pos0, track=np.array(track), T_WC=T, K=K,
+             size=np.array([Ww, Hh]), fps=30)               # for drawing the run with the splat (gs_play.py, styx)
     pick = [frames[i] for i in np.linspace(0, len(frames) - 1, 6).astype(int)]
     cv2.imwrite(str(out.with_suffix(".jpg")), np.vstack([np.hstack([cv2.resize(p, (640, 360)) for p in pick[:3]]),
                                                          np.hstack([cv2.resize(p, (640, 360)) for p in pick[3:]])]))

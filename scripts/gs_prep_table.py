@@ -31,7 +31,7 @@ def main():
     out, srcs = Path(args[0]), [Path(a) for a in args[1:]]
     (out / "images").mkdir(parents=True, exist_ok=True)
     cams, pts, cols = [], [], []
-    for p in [q for src in srcs for q in sorted((src / "frames").glob("*.npz"))]:
+    for sw, p in [(k, q) for k, src in enumerate(srcs) for q in sorted((src / "frames").glob("*.npz"))]:
         z = np.load(p)
         f = {"bgr": z["bgr"], "K": z["K"], "depth": z["depth"], "t": 0.0}
         per = AprilTagPerception({}, scene_config.TABLE)
@@ -41,7 +41,8 @@ def main():
         T, K = per.T_WC, z["K"]
         name = f"{len(cams):04d}.jpg"
         cv2.imwrite(str(out / "images" / name), z["bgr"])
-        cams.append({"image": name, "K": K.tolist(), "w": z["bgr"].shape[1], "h": z["bgr"].shape[0], "c2w": T.tolist()})
+        cams.append({"image": name, "K": K.tolist(), "w": z["bgr"].shape[1], "h": z["bgr"].shape[0], "c2w": T.tolist(),
+                     "sweep": sw})                         # gs_train fits one rigid correction per sweep (base place)
         d = z["depth"]
         v, u = np.nonzero((d > 0.2) & (d < 3.0)); v, u = v[::4], u[::4]; zz = d[v, u]
         P = np.stack([(u - K[0, 2]) / K[0, 0] * zz, (v - K[1, 2]) / K[1, 1] * zz, zz], 1) @ T[:3, :3].T + T[:3, 3]
@@ -62,7 +63,8 @@ def main():
         if per.T_WC is not None:
             name = f"{len(cams):04d}.jpg"
             cv2.imwrite(str(out / "images" / name), und)
-            cams.append({"image": name, "K": Kg.tolist(), "w": und.shape[1], "h": und.shape[0], "c2w": per.T_WC.tolist()})
+            cams.append({"image": name, "K": Kg.tolist(), "w": und.shape[1], "h": und.shape[0], "c2w": per.T_WC.tolist(),
+                         "sweep": len(srcs)})
         else:
             print("gt camera: no table frame; left out")
     P, C = np.concatenate(pts), np.concatenate(cols)
