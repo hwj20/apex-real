@@ -37,6 +37,11 @@ OBJECTS: dict[int, ObjectSpec] = {
 }
 
 
+# which oracle tag is stuck on which scene-model object (scene_model_1201 ids): the stickers are physical, so the
+# correspondence is written down here, once per setup
+ORACLE_TAG = {"g1": 14, "g0": 15}
+
+
 def body_id(key) -> str:
     """The belief id of an OBJECTS key: tag ids become 'tag<id>', colour objects keep their name."""
     return key if isinstance(key, str) else f"tag{key}"
