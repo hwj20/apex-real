@@ -45,6 +45,26 @@ def live_frames(heads: str | None, width: int) -> list[dict]:
     return out
 
 
+def central_view(frames: list[dict]) -> int:
+    """The frame whose image centre is nearest the table top's centre (each frame's camera from the corner tags)."""
+    from pglpa.perception.apriltag import AprilTagPerception
+    best, k_best = np.inf, 0
+    for k, f in enumerate(frames):
+        per = AprilTagPerception({}, scene_config.TABLE)
+        per.update({**f, "t": 0.0})
+        if per.T_WC is None or per.support is None:
+            continue
+        c = np.r_[per.support.polygon.mean(0), 0.0]
+        T_CW = np.linalg.inv(per.T_WC)
+        q = T_CW[:3, :3] @ c + T_CW[:3, 3]
+        K = np.asarray(f["K"], float)
+        uv = q[:2] / q[2] * [K[0, 0], K[1, 1]] + [K[0, 2], K[1, 2]]
+        d = np.hypot(*(uv - [K[0, 2], K[1, 2]]))
+        if q[2] > 0 and d < best:
+            best, k_best = d, k
+    return k_best
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--heads", help='head poses "pan,tilt;pan,tilt" (moves the head)')
@@ -67,8 +87,8 @@ def main():
         for k, f in enumerate(frames):
             np.savez_compressed(fd / f"{k:02d}.npz", bgr=f["bgr"], depth=f["depth"], K=np.asarray(f["K"], float),
                                 **{x: np.asarray(f[x]) for x in ("depth_scale", "head") if x in f})
-    mid = len(frames) // 2                                         # the middle view sees the most
-    boxes = vlm_boxes(frames[mid]) if a.boxes else None
+    mid = central_view(frames)                     # the view that looks at the table's middle (12/1: by list order,
+    boxes = vlm_boxes(frames[mid]) if a.boxes else None   # the middle was a downward view cutting the objects off)
     if boxes:
         print("VLM:", [b[0] for b in boxes])
     model = SceneModel.build(frames, scene_config.TABLE, boxes=boxes, box_view=mid)
