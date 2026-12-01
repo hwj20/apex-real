@@ -49,6 +49,7 @@
   - `$PY scripts/e1_replay.py --backend apriltag --eval ~/pglpa_trials/trial_*`
 
 ## 5. S1（有余力当天就开始；否则 12/1）
+机器人感知一律用无标记的 gaussian 后端（`--backend gaussian`，现在是默认）：tag 只做真值，不给机器人看。
 1. **【你】** 在 panel 里检查 BLOCK 动作每个关节的方向，确认没问题之前手臂不动。
 2. 干跑（手臂不动，只出决策）5 次：`$PY scripts/s1_run.py --object "<水瓶>" --speed mid --rep 1`
 3. 带手臂跑：**【你】** 在旁边看着，手放在 STOP 旁边。

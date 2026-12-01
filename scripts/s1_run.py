@@ -47,7 +47,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--arm", action="store_true", help="move the arm (only with someone watching)")
-    ap.add_argument("--backend", choices=("apriltag", "gaussian"), default="apriltag")
+    ap.add_argument("--backend", choices=("apriltag", "gaussian"), default="gaussian",
+                    help="robot perception; tags are ground truth only (12/1), apriltag = the offline oracle")
     ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model")
     a = ap.parse_args()
     from xlerobot_api import client
