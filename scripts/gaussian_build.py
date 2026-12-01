@@ -15,6 +15,8 @@ Output: --out (default ~/pglpa_trials/scene_model): objects.json + one .npz per 
 from __future__ import annotations
 
 import argparse
+
+import numpy as np
 import sys
 from pathlib import Path
 
@@ -60,6 +62,11 @@ def main():
     else:
         frames = live_frames(a.heads, a.width)
     print(len(frames), "views")
+    if not a.rec:                                  # the raw views too: a trained 3DGS (v2, styx) is built from them
+        fd = a.out / "frames"; fd.mkdir(parents=True, exist_ok=True)
+        for k, f in enumerate(frames):
+            np.savez_compressed(fd / f"{k:02d}.npz", bgr=f["bgr"], depth=f["depth"], K=np.asarray(f["K"], float),
+                                **{x: np.asarray(f[x]) for x in ("depth_scale", "head") if x in f})
     mid = len(frames) // 2                                         # the middle view sees the most
     boxes = vlm_boxes(frames[mid]) if a.boxes else None
     if boxes:
