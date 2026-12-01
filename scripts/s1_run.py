@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import baselines, exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
+from pglpa import gt, baselines, exec as X, graph, pipeline, scene_config, stage1     # noqa: E402
 from pglpa.perception.apriltag import AprilTagPerception             # noqa: E402
 from pglpa.sim import rollout                                        # noqa: E402
 from pglpa.timing import now, pi_to_ws, sync_pi                      # noqa: E402
@@ -49,7 +49,8 @@ def main():
     ap.add_argument("--arm", action="store_true", help="move the arm (only with someone watching)")
     ap.add_argument("--backend", choices=("apriltag", "gaussian"), default="gaussian",
                     help="robot perception; tags are ground truth only (12/1), apriltag = the offline oracle")
-    ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model")
+    ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model_1201")
+    ap.add_argument("--gt", type=int, default=0, help="the ground-truth webcam: records the trial, labels its outcome")
     a = ap.parse_args()
     from xlerobot_api import client
     r = client.XLeRobot()
@@ -80,6 +81,10 @@ def main():
         trial.append("exec.jsonl", {"t": now(), "recheck_p_null": p})
         return p >= stage1.ETA
 
+    import threading
+    stop, stats = threading.Event(), {}
+    gtt = threading.Thread(target=gt.record, args=(a.gt, trial, stop, stats), daemon=True)
+    gtt.start(); time.sleep(1.5)                       # the webcam's exposure settles
     off = sync_pi()                                    # the Pi stamps frames on its own clock (65 ms off on 11/29)
     trial.meta["clock_offset"] = off
     print(f"Pi clock offset {off * 1000:+.1f} ms", flush=True)
@@ -137,10 +142,16 @@ def main():
         ex.thread.join(10)
         trial.write("exec_result.json", ex.result)
     trial.write("timing.json", timing)
-    print(trial.dir, "acted" if acted else "no action", ex.result if ex else "")
-    ok = input("outcome - success? [y/n] ").strip().lower().startswith("y")
-    why = "" if ok else input(f"failure type {FAILURES}: ").strip()
-    trial.write("outcome.json", {"success": ok, "failure": why or None, "labelled_by": "operator", "t": time.time()})
+    time.sleep(1.0)                                    # the fall, if any, finishes on camera
+    stop.set(); gtt.join(5)
+    trial.meta.update(**stats); trial.write("meta.json", trial.meta)
+    try:                                               # 12/1: labelled from the ground-truth camera, no operator
+        res = gt.outcome(trial.dir, a.object, a.model, scene_config.TABLE)
+    except Exception as e:                             # noqa: BLE001 - keep the trial; label it later (e1_label)
+        res = {"success": None, "error": f"{type(e).__name__}: {e}"}
+    trial.write("outcome.json", {**res, "labelled_by": "gt_cam_auto", "t": time.time()})
+    print(trial.dir, "acted" if acted else "no action", ex.result if ex else "", "| outcome:",
+          res.get("event"), "success" if res.get("success") else "FAIL" if res.get("success") is False else "?")
     trial.close()
 
 

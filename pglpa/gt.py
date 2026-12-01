@@ -36,6 +36,32 @@ def open_cam(dev: int, exposure: int | None = EXPOSURE) -> cv2.VideoCapture:
     return cap
 
 
+def record(dev: int, trial, stop, stats: dict) -> None:
+    """The ground-truth camera's frames into trial/gt_cam, named by workstation arrival time, until stop is set."""
+    import time
+    cap = open_cam(dev)
+    n, t0 = 0, time.time()
+    while not stop.is_set():
+        ok, img = cap.read()
+        if ok:
+            trial.gt_frame(img, time.time())
+            n += 1
+    cap.release()
+    stats.update(gt_frames=n, gt_hz=n / max(1e-6, time.time() - t0))
+
+
+def outcome(trial_dir, label: str, model_dir, table) -> dict:
+    """outcome.json from the trial's gt_cam frames: the launched object (by its scene-model label) tracked without
+    markers, its first event (gt.label); success = it did not fall."""
+    from .perception.gaussian import SceneModel
+    o = next(o for o in SceneModel.load(model_dir).objects.values() if o.label == label)
+    T, p, per = blob_track(Path(trial_dir) / "gt_cam", table, rolling_height(o.geom))
+    res = label_fn(T, {o.id: p}, o.id, per.support, {o.id: o.geom.radius_xy()})
+    res["seen_frac"] = float(np.mean(~np.isnan(p[:, 0])))
+    res["success"] = res["event"] != "fall"
+    return res
+
+
 def tracks(gt_dir, objects, table, cal: dict | None = None) -> tuple[np.ndarray, dict, AprilTagPerception]:
     """(times, {object id: (T, 3) positions, NaN where unseen}, the perception with the table) over the frames."""
     cal = cal or json.loads(CAL.read_text())
@@ -124,7 +150,7 @@ def _fit(times, P, upto: int, window: float = FIT_WINDOW):
     return lambda t: np.column_stack([np.polyval(c, np.asarray(t) - t0) for c in C])
 
 
-def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:
+def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:  # noqa: D401
     """outcome.json for the launched object obj: the first of its fall or contact, else none."""
     p = P[obj]
     seen = ~np.isnan(p[:, 0])
@@ -170,3 +196,6 @@ def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict:
     if not events:
         return {"event": "none", "t": None, "pos": None, "source": "gt_cam_auto"}
     return {**min(events, key=lambda e: e["t"]), "source": "gt_cam_auto", "all": events}
+
+
+label_fn = label

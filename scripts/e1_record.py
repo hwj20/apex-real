@@ -28,18 +28,6 @@ from pglpa.trial_log import Trial                         # noqa: E402
 API = "http://127.0.0.1:8766"
 
 
-def gt_capture(index: int, trial: Trial, stop: threading.Event, stats: dict) -> None:
-    cap = gt.open_cam(index)
-    n, t0 = 0, time.time()
-    while not stop.is_set():
-        ok, img = cap.read()
-        if ok:
-            trial.gt_frame(img, time.time())
-            n += 1
-    cap.release()
-    stats.update(gt_frames=n, gt_hz=n / max(1e-6, time.time() - t0))
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--object", required=True)
@@ -54,10 +42,10 @@ def main():
     trial = Trial(None, scenario="E1", object=a.object, speed=a.speed, rep=a.rep, backend="raw",
                   setup=scene_config.describe(), note=a.note, clock_offset=off0, clock_offset_rtt=rtt0)
     stop, stats = threading.Event(), {}
-    gt = None
+    gtt = None
     if a.gt is not None:
-        gt = threading.Thread(target=gt_capture, args=(a.gt, trial, stop, stats), daemon=True)
-        gt.start()
+        gtt = threading.Thread(target=gt.record, args=(a.gt, trial, stop, stats), daemon=True)
+        gtt.start()
     r = requests.post(f"{API}/record/start", json={"name": trial.id, "seconds": a.seconds}, timeout=10)
     r.raise_for_status()
     time.sleep(1.5)                                        # the colour stream's warm-up (11/27: ~1.5 s)
@@ -70,8 +58,8 @@ def main():
             break
         time.sleep(0.2)
     stop.set()
-    if gt is not None:
-        gt.join(5)
+    if gtt is not None:
+        gtt.join(5)
     off1, rtt1 = timing.pi_clock_offset()                            # again at the end: the drift over the trial
     d415.fetch(trial.id, trial.dir / "d415")
     trial.meta.update(record=st, **stats, clock_offset=(off0 + off1) / 2, clock_offset_start=off0,
