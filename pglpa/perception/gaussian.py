@@ -180,12 +180,18 @@ def dense_depth(depth: np.ndarray, k: int = 5) -> np.ndarray:
     return np.where(depth > 0, depth, np.where(c > 0, s / np.maximum(c, 1e-6), 0)).astype(np.float32)
 
 
-def fit_proxy(P: np.ndarray, views: list | None = None) -> tuple[CollisionProxy, np.ndarray, dict]:
+TIE = 0.0015         # m: proxies whose fits differ by less than this are a tie the geometry cannot settle
+
+
+def fit_proxy(P: np.ndarray, views: list | None = None, shape: str | None = None
+              ) -> tuple[CollisionProxy, np.ndarray, dict]:
     """The primitive whose surface best explains points P (W, an object resting on z = 0) -> (proxy, T_WO of its
     frame, {kind: rms}). Each candidate's parameters are least-squares fits of: the points' distances to its surface,
     and (views: [(T_WC, K, dense depth)]) how deep its surface sits in space the cameras saw through. Without the
     second term a view from one side lets a primitive swell into the unseen space behind (11/27 night, real table:
-    a 16 m sphere through a flat object's visible face). The bounding rectangle and the top only start the fit."""
+    a 16 m sphere through a flat object's visible face). The bounding rectangle and the top only start the fit.
+    shape: the kind the object's name says ('cylinder' for a bottle, llm.shape_of): it wins a tie, never a clear fit
+    (12/1: a glass bottle fit a box 7.4 mm, a cylinder 7.6 mm; glass edges are noisy in depth)."""
     Q = P if len(P) <= 800 else P[np.random.default_rng(0).choice(len(P), 800, replace=False)]
     top = float(np.percentile(P[:, 2], 98))
     (cx, cy), (a, b), ang = cv2.minAreaRect(P[:, :2].astype(np.float32))
@@ -193,7 +199,7 @@ def fit_proxy(P: np.ndarray, views: list | None = None) -> tuple[CollisionProxy,
     L, S = max(a, b), min(a, b)
     starts = {"sphere": [cx, cy, top / 2], "box": [cx, cy, yaw, L / 2, S / 2, top / 2],
               "cylinder": [cx, cy, (L + S) / 4, top / 2], "cylinder_lying": [cx, cy, yaw, top / 2, L / 2]}
-    best, rms = None, {}
+    fits, rms = {}, {}
     for name, q0 in starts.items():
         kind = name.split("_")[0]
 
@@ -210,9 +216,10 @@ def fit_proxy(P: np.ndarray, views: list | None = None) -> tuple[CollisionProxy,
         q = _nelder_mead(cost, q0, step)
         e = float(np.sqrt(cost(q)))
         rms[name] = e
-        if best is None or e < best[0]:
-            best = (e, kind, *_frame(name, q))
-    _, kind, size, R, c = best
+        fits[name] = (e, kind, *_frame(name, q))
+    best = min(fits.values(), key=lambda f: f[0])
+    tied = [f for f in fits.values() if f[0] <= best[0] + TIE and f[1] == shape]
+    _, kind, size, R, c = min(tied, key=lambda f: f[0]) if tied else best
     T = np.eye(4); T[:3, :3] = R; T[:3, 3] = c
     return CollisionProxy(kind, tuple(float(s) for s in size)), T, rms
 
@@ -286,7 +293,12 @@ class SceneModel:
         for name, g in groups:
             if len(g) < 100 or np.percentile(P[g, 2], 95) < 0.015:      # flat things (paper, tags) are the table's
                 continue
-            geom, T, rms = fit_proxy(P[g], views)
+            from .. import llm
+            try:
+                shape = llm.shape_of(name) if name != "object" else None
+            except Exception:                               # noqa: BLE001 - no VLM: the geometry alone decides
+                shape = None
+            geom, T, rms = fit_proxy(P[g], views, shape)
             Q = (P[g] - T[:3, 3]) @ T[:3, :3]
             mu, rgb, scale, alpha = _gaussians(Q, C[g], V[g], len(frames))
             objs.append(GaussianObject(f"g{len(objs)}", mu, rgb, scale, alpha, geom, T, label=name, fit_rms=rms))

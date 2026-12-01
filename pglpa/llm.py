@@ -91,6 +91,20 @@ def vulnerability(label_a: str, label_b: str) -> float:
     return c[key]["w"]
 
 
+def shape_of(label: str) -> str:
+    """The primitive a label's object is closest to: 'sphere', 'box' or 'cylinder', cached. Only breaks a tie between
+    proxy fits (gaussian.fit_proxy): the geometry decides when it can."""
+    c = _cache()
+    key = f"shape|{label}"
+    if key not in c:
+        ans, _, _ = chat_json(f"Which simple shape is a typical {label} closest to: sphere, box or cylinder?",
+                              {"type": "object", "properties": {"shape": {"enum": ["sphere", "box", "cylinder"]}},
+                               "required": ["shape"]}, max_tokens=20)
+        c[key] = ans["shape"]
+        _save(c)
+    return c[key]
+
+
 def physics_ranges(label: str) -> dict:
     """{'mass': (lo, hi) kg, 'friction': (lo, hi)} for a label, from the language model, cached."""
     c = _cache()
@@ -99,7 +113,8 @@ def physics_ranges(label: str) -> dict:
         # grams: asked for kg, the model gave a tennis ball 55-60 'kg' (11/27); grams is how people say it
         ans, _, _ = chat_json(
             f"Give a plausible range for the mass in grams of a typical {label}, and for its sliding friction "
-            f"coefficient on a laminate table. Ranges, not single values.",
+            f"coefficient on a laminate table. Ranges, not single values; the mass range covers every state it may "
+            f"be in (full or empty, open or closed).",
             {"type": "object", "properties": {"grams_lo": {"type": "number"}, "grams_hi": {"type": "number"},
                                               "mu_lo": {"type": "number"}, "mu_hi": {"type": "number"}},
              "required": ["grams_lo", "grams_hi", "mu_lo", "mu_hi"]}, max_tokens=60)
