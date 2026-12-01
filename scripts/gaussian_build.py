@@ -60,10 +60,11 @@ def main():
     else:
         frames = live_frames(a.heads, a.width)
     print(len(frames), "views")
-    boxes = vlm_boxes(frames[0]) if a.boxes else None
+    mid = len(frames) // 2                                         # the middle view sees the most
+    boxes = vlm_boxes(frames[mid]) if a.boxes else None
     if boxes:
         print("VLM:", [b[0] for b in boxes])
-    model = SceneModel.build(frames, scene_config.TABLE, boxes=boxes)
+    model = SceneModel.build(frames, scene_config.TABLE, boxes=boxes, box_view=mid)
     if boxes:
         from pglpa import llm
         for o in model.objects.values():

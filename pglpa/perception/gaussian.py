@@ -238,10 +238,10 @@ class SceneModel:
 
     @classmethod
     def build(cls, frames: list[dict], table: TableSpec, dist=None, stride: int = 2,
-              boxes: list | None = None) -> "SceneModel":
+              boxes: list | None = None, box_view: int = 0) -> "SceneModel":
         """frames: static views of the resting scene ({'bgr', 'K', 'depth'}), each seeing some corner tags.
-        boxes: [(name, (x0, y0, x1, y1) pixels in frames[0])], the VLM's objects (vlm_boxes): each fused point goes
-        to the smallest box it projects into in the first view, then to that box's biggest 3D-connected piece (a box
+        boxes: [(name, (x0, y0, x1, y1) pixels in frames[box_view])], the VLM's objects (vlm_boxes): each fused point
+        goes to the smallest box it projects into in that view, then to that box's biggest 3D-connected piece (a box
         also covers what is behind and beside its object). Without boxes, objects are the separate clusters on the
         table (11/27 night, real table: touching objects merge, so clutter needs the boxes)."""
         dc = DepthClusterPerception(table, dist)
@@ -253,7 +253,7 @@ class SceneModel:
             dc.tags.update({**f, "t": float(k)})
             if dc.T_WC is None or f.get("depth") is None:
                 continue
-            if k == 0:
+            if k == box_view:
                 T0, K0 = dc.T_WC.copy(), np.asarray(f["K"], float)
             if k in pick:
                 views.append((dc.T_WC.copy(), np.asarray(f["K"], float), dense_depth(f["depth"])))
@@ -264,7 +264,7 @@ class SceneModel:
         P, C, V = np.vstack(P), np.vstack(C), np.concatenate(V)
         if boxes:
             if T0 is None:
-                raise RuntimeError("the boxes' view (frames[0]) has no table frame or no depth")
+                raise RuntimeError("the boxes' view has no table frame or no depth")
             Pc = (P - T0[:3, 3]) @ T0[:3, :3]
             uv = (Pc[:, :2] / Pc[:, 2:]) * [K0[0, 0], K0[1, 1]] + [K0[0, 2], K0[1, 2]]
             area = np.full(len(P), np.inf)
@@ -284,7 +284,7 @@ class SceneModel:
             groups = [("object", np.flatnonzero(idx == k)) for k in range(1, n)]
         objs = []
         for name, g in groups:
-            if len(g) < 100:
+            if len(g) < 100 or np.percentile(P[g, 2], 95) < 0.015:      # flat things (paper, tags) are the table's
                 continue
             geom, T, rms = fit_proxy(P[g], views)
             Q = (P[g] - T[:3, 3]) @ T[:3, :3]
@@ -371,7 +371,8 @@ def vlm_boxes(frame: dict, timeout: float = 60.0) -> list:
                                                      "minItems": 4, "maxItems": 4}},
         "required": ["name", "bbox_2d"]}}}, "required": ["objects"]}
     ans, _, _ = llm.chat_json("List every separate object standing or lying on the table top (not the table, not "
-                              "things beside or behind it). For each give a short name and its bounding box "
+                              "things beside or behind it). The square black-and-white QR-like markers stuck flat on "
+                              "the table, papers and cables are part of the table: do not list them. For each give a short name and its bounding box "
                               "bbox_2d = [x1, y1, x2, y2] in the image, coordinates scaled 0-1000.", schema,
                               max_tokens=1200, timeout=timeout, image_jpg=jpg.tobytes())
     H, W = img.shape[:2]
