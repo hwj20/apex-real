@@ -51,8 +51,12 @@ def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=No
     bgr = frame["bgr"]
     h, w = bgr.shape[:2]
     with T("llm"):
-        ans, raw, dt = llm.chat_json(PROMPT.format(w=w, h=h), SCHEMA, max_tokens=300,
-                                     image_jpg=cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
+        try:
+            ans, raw, dt = llm.chat_json(PROMPT.format(w=w, h=h), SCHEMA, max_tokens=300,
+                                         image_jpg=cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
+        except ValueError as e:                        # 12/1: a reply cut off mid-JSON: no decision this tick
+            return StepResult(Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),
+                              None, llm_record={"error": str(e)[:300]}, timing=T.records)
     rec = {"prompt": PROMPT.format(w=w, h=h), "raw": raw, "parsed": ans, "latency_s": dt, "model": llm.MODEL}
     if not ans["intervene"]:
         return StepResult(Decision(False, ans["reason"], None, path="dismiss_llm"), None, llm_record=rec,
