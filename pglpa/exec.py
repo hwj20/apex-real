@@ -75,6 +75,10 @@ class Executor:
         st0 = self.r.state()
         q0 = {k: v for k, v in st0["groups"][f"{side}_arm"].items() if k != "gripper"}
         G = skills.goals(action, robot)
+        dy = action.params.get("base_dy", 0.0)
+        if dy:                                            # S4: the base slides sideways first (blocking call)
+            self.log({"t": now(), "cmd": "base", "dy": dy})
+            self.r.base_move(dy=dy)
         t0, k, aborted = now(), 0, None
         sent = self._send(side, G[0]); k = 1
         if "error" in sent:
@@ -93,6 +97,9 @@ class Executor:
             time.sleep(self.dt)
         if aborted:
             self.log({"t": now(), "cmd": "abort", "why": aborted})
-        self.r._call("POST", f"/arm/{side}/joints", {"joints": q0, "wait": False, "speed": 30.0})
+        self.r._call("POST", f"/arm/{side}/joints", {"joints": q0, "wait": True, "speed": 30.0})
         self.log({"t": now(), "cmd": "return", "joints": q0})
+        if dy:                                            # and back to where the trial started
+            self.r.base_move(dy=-dy)
+            self.log({"t": now(), "cmd": "base", "dy": -dy})
         self.result = {"ok": aborted is None, "aborted": aborted, "seconds": now() - t0}

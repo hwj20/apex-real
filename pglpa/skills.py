@@ -53,6 +53,30 @@ def t_move(robot: RobotPose, arm: str, p) -> float:
     return ARM_START + float(np.linalg.norm(np.asarray(p) - robot.rest_W[arm])) / ARM_SPEED
 
 
+# S4 (12/1): a point out of the arm's reach is reached by first sliding the base sideways along its own y axis (the
+# table edge it faces), then blocking as usual. The base is slow: 0.12 m took 1.7 s, 0.30 m 3.5 s (11/29-12/1 logs).
+BASE_SHIFTS = (0.15, -0.15, 0.30, -0.30)               # m, + = the robot's left
+BASE_SPEED, BASE_START = 0.10, 0.5                     # m/s, s (ramp and command overhead)
+
+
+def shifted(robot: RobotPose, dy: float) -> RobotPose:
+    """The robot after a sideways base move of dy (m, + left): every point of it moves by dy along its body y."""
+    if not dy:
+        return robot
+    off = robot.T_W_body[:3, 1] * dy
+    T = robot.T_W_body.copy(); T[:3, 3] += off
+    return RobotPose(T, {s: p + off for s, p in robot.shoulders_W.items()}, {s: p + off for s, p in robot.rest_W.items()})
+
+
+def t_base(dy: float) -> float:
+    return BASE_START + abs(dy) / BASE_SPEED if dy else 0.0
+
+
+def exec_time(robot: RobotPose, arm: str, p, base_dy: float = 0.0) -> float:
+    """Command to the hand in place: the base move first (if any), then the arm from its (moved) rest point."""
+    return t_base(base_dy) + t_move(shifted(robot, base_dy), arm, p)
+
+
 def _linear(a, b, t0, t1):
     a, b = np.asarray(a, float), np.asarray(b, float)
 
@@ -72,10 +96,14 @@ def barrier_pose(robot: RobotPose, arm: str, p) -> tuple[np.ndarray, float, np.n
 
 
 def block_body(robot: RobotPose, action: Action) -> RobotBody:
-    """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there."""
-    c, yaw, _ = barrier_pose(robot, action.arm, action.params["point"])
-    t1 = T_PLAN + action.t_exec
-    return RobotBody(f"barrier_{action.arm}", BARRIER_HALF, _linear(robot.rest_W[action.arm], c, T_PLAN, t1), yaw=yaw)
+    """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there (after the base's sideways
+    move, if the action has one: the arm waits at its moved rest point until the base is there)."""
+    dy = action.params.get("base_dy", 0.0)
+    rob = shifted(robot, dy)
+    c, yaw, _ = barrier_pose(rob, action.arm, action.params["point"])
+    t0, t1 = T_PLAN + t_base(dy), T_PLAN + action.t_exec
+    return RobotBody(f"barrier_{action.arm}{'_base' if dy else ''}", BARRIER_HALF,
+                     _linear(rob.rest_W[action.arm], c, t0, t1), yaw=yaw)
 
 
 def push_body(robot: RobotPose, action: Action) -> RobotBody:
@@ -97,6 +125,7 @@ def goals(action: Action, robot: RobotPose) -> list[dict]:
     BLOCK: the finger tips BARRIER_TIP past the target point, hand level (pitch 0) and pointing along shoulder ->
     target, so the forearm and hand lie low across the path (barrier_pose). PUSH: the tips behind the contact
     point, then PUSH_SPEED * PUSH_TIME along the push direction."""
+    robot = shifted(robot, action.params.get("base_dy", 0.0))   # the arm acts from where the base will be
     inv = np.linalg.inv(robot.T_W_body)
     body = lambda p: (inv @ np.r_[p, 1.0])[:3]            # noqa: E731
     if action.skill == "BLOCK":
@@ -130,7 +159,7 @@ def body_for(robot: RobotPose, action: Action) -> RobotBody:
 
 
 def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, tau: float, radius: float,
-               arms=("left", "right")) -> list[Action]:
+               arms=("left", "right"), base: bool = True) -> list[Action]:
     """The coarse grid of Stage I. hazard_track: the endangered body's nominal do-nothing positions (T, 3) over
     `times`. BLOCK: a barrier on the path at 50/70/90 % of the way to the event. PUSH: contact at 30/50 % of the
     way, pushing sideways (either side) or back against its motion. Only reachable points; t_exec from the arm."""
@@ -158,6 +187,14 @@ def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, ta
                                   arm))
                 if not feasible(robot, out[-1]):
                     out.pop()
+            elif base:                                     # S4: the nearest sideways base move that brings it in
+                for dy in sorted(BASE_SHIFTS, key=abs):
+                    if reachable(shifted(robot, dy), arm, p):
+                        a = Action("BLOCK", {"point": p.tolist(), "frac": frac, "yaw": yaw, "base_dy": dy},
+                                   exec_time(robot, arm, p, dy), arm)
+                        if feasible(robot, a):
+                            out.append(a)
+                            break
         for frac in (0.3, 0.5):
             k = int(np.searchsorted(times, frac * tau))
             if k + 1 >= len(times):

@@ -39,7 +39,8 @@ def theta_of(a: Action) -> np.ndarray:
 def action_of(seed: Action, th: np.ndarray, robot: skills.RobotPose) -> Action:
     if seed.skill == "BLOCK":
         p = [float(th[0]), float(th[1]), seed.params["point"][2]]
-        return replace(seed, params={**seed.params, "point": p}, t_exec=skills.t_move(robot, seed.arm, p))
+        return replace(seed, params={**seed.params, "point": p},
+                       t_exec=skills.exec_time(robot, seed.arm, p, seed.params.get("base_dy", 0.0)))
     c = [float(th[0]), float(th[1]), seed.params["contact"][2]]
     return replace(seed, params={**seed.params, "contact": c, "direction": [float(np.cos(th[2])), float(np.sin(th[2])), 0.0]},
                    t_exec=skills.t_move(robot, seed.arm, c))
