@@ -31,7 +31,8 @@ def main():
         if out.exists() and not a.force and json.loads(out.read_text()).get("source") != "gt_cam_auto":
             print(d.name, "has an operator outcome; skipped"); continue
         meta = json.loads((d / "meta.json").read_text())
-        o = next(o for o in SceneModel.load(a.model).objects.values() if o.label == meta["object"])
+        key = meta.get("object_id", meta["object"])          # the model id when recorded with one (12/1)
+        o = next(o for o in SceneModel.load(a.model).objects.values() if key in (o.id, o.label))
         obj = o.id
         try:                                               # markerless: the object found by what moved (12/1)
             T, p, per = gt.blob_track(d / "gt_cam", scene_config.TABLE, gt.rolling_height(o.geom))

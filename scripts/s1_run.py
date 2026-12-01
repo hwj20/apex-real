@@ -35,7 +35,7 @@ def screen_record(scr) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--object", required=True)
+    ap.add_argument("--object", required=True, help="the scene model's id (g1) or name of the launched object")
     ap.add_argument("--speed", choices=("short", "mid", "long", "push"), required=True,
                     help="ramp slot, or push = launched by hand (the speed is measured by the GT camera)")
     ap.add_argument("--rep", type=int, required=True)
@@ -50,6 +50,8 @@ def main():
     ap.add_argument("--backend", choices=("apriltag", "gaussian"), default="gaussian",
                     help="robot perception; tags are ground truth only (12/1), apriltag = the offline oracle")
     ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model_1201")
+    ap.add_argument("--scenario", choices=("S1", "S2", "S3"), default="S1",
+                    help="S1 fall prevention, S2 collision interception, S3 benign (doing nothing is right)")
     ap.add_argument("--gt", type=int, default=0, help="the ground-truth webcam: records the trial, labels its outcome")
     a = ap.parse_args()
     from xlerobot_api import client
@@ -59,7 +61,7 @@ def main():
         per = GaussianPerception(SceneModel.load(a.model), scene_config.TABLE)
     else:
         per = AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
-    trial = Trial(None, scenario="S1", object=a.object, speed=a.speed, rep=a.rep, method=a.method, backend=a.backend,
+    trial = Trial(None, scenario=a.scenario, object=a.object, speed=a.speed, rep=a.rep, method=a.method, backend=a.backend,
                   arm=a.arm, variant={"graph_trigger": not a.no_trigger, "n": a.n, "reflex": not a.no_reflex},
                   setup=scene_config.describe())
     state0 = r.state()
@@ -146,7 +148,9 @@ def main():
     stop.set(); gtt.join(5)
     trial.meta.update(**stats); trial.write("meta.json", trial.meta)
     try:                                               # 12/1: labelled from the ground-truth camera, no operator
-        res = gt.outcome(trial.dir, a.object, a.model, scene_config.TABLE)
+        res = gt.outcome(trial.dir, a.object, a.model, scene_config.TABLE, a.scenario)
+        if a.scenario == "S3":                         # benign: right = the robot did nothing
+            res["success"] = acted is None
     except Exception as e:                             # noqa: BLE001 - keep the trial; label it later (e1_label)
         res = {"success": None, "error": f"{type(e).__name__}: {e}"}
     trial.write("outcome.json", {**res, "labelled_by": "gt_cam_auto", "t": time.time()})

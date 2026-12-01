@@ -50,15 +50,19 @@ def record(dev: int, trial, stop, stats: dict) -> None:
     stats.update(gt_frames=n, gt_hz=n / max(1e-6, time.time() - t0))
 
 
-def outcome(trial_dir, label: str, model_dir, table) -> dict:
+def outcome(trial_dir, label: str, model_dir, table, scenario: str = "S1") -> dict:
     """outcome.json from the trial's gt_cam frames: the launched object (by its scene-model label) tracked without
-    markers, its first event (gt.label); success = it did not fall."""
+    markers, the other scene-model objects where they rest (contacts with them count), its first event (label).
+    Success: S1 it did not fall; S2 it touched none of the others; S3 (benign) is judged by the robot's action."""
     from .perception.gaussian import SceneModel
-    o = next(o for o in SceneModel.load(model_dir).objects.values() if o.label == label)
+    objs = SceneModel.load(model_dir).objects.values()
+    o = next(o for o in objs if label in (o.id, o.label))      # the model id (stable) or its VLM name
     T, p, per = blob_track(Path(trial_dir) / "gt_cam", table, rolling_height(o.geom))
-    res = label_fn(T, {o.id: p}, o.id, per.support, {o.id: o.geom.radius_xy()})
+    P = {o.id: p, **{q.id: np.tile(q.T_rest[:3, 3], (len(T), 1)) for q in objs if q.id != o.id}}
+    res = label_fn(T, P, o.id, per.support, {q.id: q.geom.radius_xy() for q in objs})
     res["seen_frac"] = float(np.mean(~np.isnan(p[:, 0])))
-    res["success"] = res["event"] != "fall"
+    events = [e["event"] for e in res.get("all", [])]
+    res["success"] = {"S1": "fall" not in events, "S2": not any(e.startswith("contact") for e in events)}.get(scenario)
     return res
 
 

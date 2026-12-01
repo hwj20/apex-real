@@ -30,7 +30,7 @@ API = "http://127.0.0.1:8766"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--object", required=True)
+    ap.add_argument("--object", required=True, help="the scene model's id (g1) or name of the launched object")
     ap.add_argument("--speed", choices=("short", "mid", "long", "push"), required=True,
                     help="ramp slot, or push = launched by hand (the speed is measured by the GT camera)")
     ap.add_argument("--rep", type=int, required=True)

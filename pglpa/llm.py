@@ -77,7 +77,8 @@ def vulnerability(label_a: str, label_b: str) -> float:
     key = f"w|{label_a}|{label_b}"
     if key not in c:
         what = (f"a {label_a} falls off a table onto the floor" if label_b == "fall"
-                else f"a {label_a} bumps into a {label_b} at about 0.3 m/s")
+                else f"a rolling {label_a} bumps into a {label_b} at about 0.3 m/s, which may knock the {label_b} "
+                     f"over or push it along")       # 12/1: without the consequence a can on a glass bottle was 0.2
         ans, _, _ = chat_json(
             f"A household robot watches a table. How undesirable is it if {what}? Consider breakage, spills, "
             f"injury, mess, and harm to a soft or valuable thing. Answer with a number from 0 (harmless) to 1 "
@@ -112,13 +113,15 @@ def physics_ranges(label: str) -> dict:
     if key not in c:
         # grams: asked for kg, the model gave a tennis ball 55-60 'kg' (11/27); grams is how people say it
         ans, _, _ = chat_json(
-            f"Give a plausible range for the mass in grams of a typical {label}, and for its sliding friction "
-            f"coefficient on a laminate table. Ranges, not single values; the mass range covers every state it may "
-            f"be in (full or empty, open or closed).",
-            {"type": "object", "properties": {"grams_lo": {"type": "number"}, "grams_hi": {"type": "number"},
+            f"A typical {label} on a table, with whatever it may contain: its total mass in grams when lightest "
+            f"(e.g. empty) and when heaviest (e.g. full, contents included), and a range for its sliding friction "
+            f"coefficient on a laminate table.",
+            {"type": "object", "properties": {"grams_lightest": {"type": "number"}, "grams_heaviest": {"type": "number"},
                                               "mu_lo": {"type": "number"}, "mu_hi": {"type": "number"}},
-             "required": ["grams_lo", "grams_hi", "mu_lo", "mu_hi"]}, max_tokens=60)
-        c[key] = {"mass": (ans["grams_lo"] / 1000.0, ans["grams_hi"] / 1000.0), "friction": (ans["mu_lo"], ans["mu_hi"])}
+             "required": ["grams_lightest", "grams_heaviest", "mu_lo", "mu_hi"]}, max_tokens=60)
+        # 12/1: asked for one range, 'aluminum can' came back 10-15 g (empty only); the two states make it say both
+        lo, hi = sorted((ans["grams_lightest"], ans["grams_heaviest"]))
+        c[key] = {"mass": (lo / 1000.0, hi / 1000.0), "friction": (ans["mu_lo"], ans["mu_hi"])}
         _save(c)
     return c[key]
 

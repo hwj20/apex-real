@@ -26,6 +26,12 @@ OBJECTS: dict[int, ObjectSpec] = {
                    protected=True),
     13: ObjectSpec("plush toy", CollisionProxy("box", (0.06, 0.05, 0.08)), 0.03, tag_offset=(0, 0, 0.08),
                    protected=True),
+    # 12/1: the real objects. Their tags are for the fiducial oracle and nothing else (the robot's perception is the
+    # markerless Gaussian model). Sizes from the 12/1 scene model (scene_model_1201).
+    14: ObjectSpec("soda can", CollisionProxy("cylinder", (0.030, 0.053)), 0.03, tag_offset=(0, 0, 0.053),
+                   tag_on_top=False, tag_height=0.030),     # tag on the can's bottom, the end facing the robot
+    15: ObjectSpec("coffee bottle", CollisionProxy("cylinder", (0.030, 0.091)), 0.03, tag_offset=(0, 0, 0.091),
+                   protected=True),                         # tag flat on the cap
     # balls carry no tag: found by colour (MEASURE the HSV range on the real ball under the lab's light)
     "tennis_ball": ColorSpec("tennis ball", CollisionProxy("sphere", (0.0335,)), (25, 80, 80), (45, 255, 255)),
 }

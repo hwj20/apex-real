@@ -338,10 +338,18 @@ class SceneModel:
             x0, y0 = np.maximum(uv.min(0) - 20, 0).astype(int)
             x1, y1 = np.minimum(uv.max(0) + 20, frame["bgr"].shape[1::-1]).astype(int)
             ok, jpg = cv2.imencode(".jpg", frame["bgr"][y0:y1, x0:x1])
-            ans, _, _ = llm.chat_json("Name the object in this image in two or three words (e.g. 'glass jar', "
-                                      "'tennis ball', 'plush toy').",
-                                      {"type": "object", "properties": {"name": {"type": "string", "maxLength": 40}},
-                                       "required": ["name"]}, max_tokens=20, image_jpg=jpg.tobytes())
+            ans, _, _ = llm.chat_json("Name the object in this image in two or three words, and say what it is made "
+                                      "of (e.g. glass, 'jar'; fabric, 'plush toy').",
+                                      {"type": "object", "properties": {
+                                          "material": {"enum": ["glass", "ceramic", "metal", "plastic", "paper",
+                                                                "wood", "fabric", "rubber", "food", "other"]},
+                                          "name": {"type": "string", "maxLength": 40}},
+                                       "required": ["material", "name"]}, max_tokens=30, image_jpg=jpg.tobytes())
+            # the material is what a fall or a knock costs (12/1: 'coffee bottle' bumped 0.2, 'glass ...' 0.8)
+            name = ans["name"].strip().lower()
+            if ans["material"] != "other" and ans["material"] not in name:
+                name = f"{ans['material']} {name}"
+            ans["name"] = name
             o.label = ans["name"].strip().lower()
             ph = llm.physics_ranges(o.label)
             o.mass_range, o.friction_range = tuple(ph["mass"]), tuple(ph["friction"])
@@ -384,7 +392,8 @@ def vlm_boxes(frame: dict, timeout: float = 60.0) -> list:
         "required": ["name", "bbox_2d"]}}}, "required": ["objects"]}
     ans, _, _ = llm.chat_json("List every separate object standing or lying on the table top (not the table, not "
                               "things beside or behind it). The square black-and-white QR-like markers stuck flat on "
-                              "the table, papers and cables are part of the table: do not list them. For each give a short name and its bounding box "
+                              "the table, papers and cables are part of the table: do not list them. For each give a short name that says "
+                              "what it is made of when that matters (glass, plastic, metal...) and its bounding box "
                               "bbox_2d = [x1, y1, x2, y2] in the image, coordinates scaled 0-1000.", schema,
                               max_tokens=1200, timeout=timeout, image_jpg=jpg.tobytes())
     H, W = img.shape[:2]
