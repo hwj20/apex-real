@@ -3,7 +3,9 @@ from the corner tags (W, the table frame: every view in one frame, no registrati
 from the depth above and on the table. Writes <out>/images/*.jpg, cameras.json (K, c2w OpenCV axes), points.ply —
 the layout ~/xlr/gs_train.py reads (on styx: ~/wanjing/gs).
 
-    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/gs_prep_table.py ~/pglpa_trials/scene_model_1201_dense <out>
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/gs_prep_table.py <out> <capture dir>... [--gt 0]
+Several capture dirs (the base at different places: parallax the head alone cannot give) share W through the tags.
+--gt: also the calibrated ground-truth webcam's view, undistorted to its pinhole K (another side of the objects).
 """
 from __future__ import annotations
 
@@ -22,10 +24,14 @@ REACH = 0.25          # m around the table top kept for the initial points (the 
 
 
 def main():
-    src, out = Path(sys.argv[1]), Path(sys.argv[2])
+    args = sys.argv[1:]
+    gt_dev = None
+    if "--gt" in args:
+        i = args.index("--gt"); gt_dev = int(args[i + 1]); del args[i:i + 2]
+    out, srcs = Path(args[0]), [Path(a) for a in args[1:]]
     (out / "images").mkdir(parents=True, exist_ok=True)
     cams, pts, cols = [], [], []
-    for p in sorted((src / "frames").glob("*.npz")):
+    for p in [q for src in srcs for q in sorted((src / "frames").glob("*.npz"))]:
         z = np.load(p)
         f = {"bgr": z["bgr"], "K": z["K"], "depth": z["depth"], "t": 0.0}
         per = AprilTagPerception({}, scene_config.TABLE)
@@ -42,6 +48,23 @@ def main():
         lo, hi = per.support.polygon.min(0) - REACH, per.support.polygon.max(0) + REACH
         keep = (P[:, 0] > lo[0]) & (P[:, 0] < hi[0]) & (P[:, 1] > lo[1]) & (P[:, 1] < hi[1]) & (P[:, 2] > -0.05) & (P[:, 2] < 0.4)
         pts.append(P[keep]); cols.append(z["bgr"][v[keep], u[keep], ::-1])
+    if gt_dev is not None:
+        from pglpa import gt
+        cal = json.loads(gt.CAL.read_text())
+        Kg, dg = np.asarray(cal["K"], float), np.asarray(cal["dist"], float)
+        cap = gt.open_cam(gt_dev)
+        for _ in range(45):
+            ok, img = cap.read()
+        cap.release()
+        und = cv2.undistort(img, Kg, dg)
+        per = AprilTagPerception({}, scene_config.TABLE)
+        per.update({"bgr": und, "K": Kg, "t": 0.0})
+        if per.T_WC is not None:
+            name = f"{len(cams):04d}.jpg"
+            cv2.imwrite(str(out / "images" / name), und)
+            cams.append({"image": name, "K": Kg.tolist(), "w": und.shape[1], "h": und.shape[0], "c2w": per.T_WC.tolist()})
+        else:
+            print("gt camera: no table frame; left out")
     P, C = np.concatenate(pts), np.concatenate(cols)
     _, idx = np.unique(np.floor(P / 0.004).astype(np.int64), axis=0, return_index=True)   # one point per 4 mm voxel
     P, C = P[idx], C[idx]
