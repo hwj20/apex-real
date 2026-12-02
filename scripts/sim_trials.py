@@ -37,10 +37,18 @@ ROBOT_FWD = {"S2": 0.12}   # m toward the table: S2's robot stands at the edge a
 POS_NOISE = 0.006         # m, the Gaussian tracker's position jitter (12/1 push 4)
 TRUE_MASS = {"can": 0.30, "bottle": 0.40}
 METHODS = ("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct")
-ABLATIONS = {"no_trigger": {"graph_trigger": False}, "n1": {"n_samples": 1}, "no_reflex": {"reflex": False}}   # Table IV
+SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5}
+ABLATIONS = {"no_trigger": {"graph_trigger": False}, "n1": {"n_samples": 1}, "no_reflex": {"reflex": False},   # Table IV
+             "n4": {"n_samples": 4}, "n8": {"n_samples": 8}}       # 12/1: the mean-state N=1 did as well as N=16
+# arbitration forced (no reflex) for the two reduced variants too: the only setting where the language model's choice
+# with / without rollout descriptors, and Stage II, can differ (12/1: in every scenario every intervention was a reflex)
+ARB = {"stage1_arb": "pglpa_stage1", "graph_arb": "llm_graph"}
 
 
-def load_robot(p: Path, fwd: float = 0.0) -> skills.RobotPose:
+READY_Z = 0.12             # m above the table: where the hands hover in the ready pose (--ready)
+
+
+def load_robot(p: Path, fwd: float = 0.0, ready: bool = False) -> skills.RobotPose:
     j = json.loads(p.read_text())
     if fwd:                                   # the robot rolled fwd m toward the table (+y in W)
         for T in (j["T_W_body"], j["T_WC"]):
@@ -48,6 +56,9 @@ def load_robot(p: Path, fwd: float = 0.0) -> skills.RobotPose:
         for d in (j["shoulders_W"], j["rest_W"]):
             for k in d:
                 d[k][1] += fwd
+    if ready:                                 # a ready pose instead of the folded rest: each hand hovers over the
+        for k, sh in j["shoulders_W"].items():      # table edge in front of its shoulder (a proposal, sim only)
+            j["rest_W"][k] = [sh[0], -0.31, READY_Z]
     return skills.RobotPose(np.array(j["T_W_body"]), {k: np.array(v) for k, v in j["shoulders_W"].items()},
                             {k: np.array(v) for k, v in j["rest_W"].items()}), j
 
@@ -61,11 +72,13 @@ def lying_R(axis_xy) -> np.ndarray:
 def launch(scen: str, rng, can, bottle, support) -> dict:
     """Start pose, velocity and the launched object's label for one trial of a scenario (W, the table frame)."""
     edge_y = float(support.polygon[:, 1].min())                  # the drop edge, on the robot's side
-    if scen in ("S1", "S4"):
+    if scen in ("S1", "S1L", "S4"):
         # S4: where the edge is just beyond the right arm (x 0.62-0.72; it reaches the edge up to x ~0.59): one
         # 0.15 m base step brings it in. The base is slow (0.1 m/s), so the can is too: tau 4-6 s
-        x0 = rng.uniform(0.24, 0.40) if scen == "S1" else rng.uniform(0.62, 0.72)
+        x0 = rng.uniform(0.62, 0.72) if scen == "S4" else rng.uniform(0.24, 0.40)
         y0 = rng.uniform(-0.02, 0.05)
+        # S1L, the slow tier of S1 (12/1): in S1/S2/S4 every intervention was a reflex (no time to ask), so nothing
+        # there tells the full method from its ablations; with 4-6 s to the edge and the can in reach there is time
         tau = rng.uniform(1.5, 3.5) if scen == "S1" else rng.uniform(4.0, 6.0)
         head = np.radians(-90 + rng.uniform(-10, 10))
         v = (y0 - edge_y) / tau / max(0.3, -np.sin(head))
@@ -111,6 +124,14 @@ class World:
         truth = SceneBelief(stamp=0.0, objects=[self.can_b, self.bottle_b], supports=[support])
         self.bodies = {b.name: b for b in robot_bodies}
         self.m = mujoco.MjModel.from_xml_string(rollout.build_xml(truth, ["g1", "g0"], list(self.bodies.values())))
+        # what the head camera would show (VLM-direct's input): a light table on a dark floor, a silver can, a brown
+        # bottle, bright light. (12/1: everything was the default dark grey / red and the table edge could not be
+        # seen, so the baseline's 'nothing is in danger' said nothing about the baseline.) Looks only, no physics.
+        for name, rgba in (("table", (0.80, 0.68, 0.50, 1)), ("floor", (0.18, 0.20, 0.24, 1)),
+                           ("g_g1", (0.78, 0.80, 0.82, 1)), ("g_g0", (0.36, 0.20, 0.10, 1))):
+            self.m.geom_rgba[mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, name)] = rgba
+        self.m.vis.headlight.ambient[:] = 0.45
+        self.m.vis.headlight.diffuse[:] = 0.75
         for k, mass in (("g1", TRUE_MASS["can"]), ("g0", TRUE_MASS["bottle"])):
             bid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, k)
             self.m.body_inertia[bid] *= mass / self.m.body_mass[bid]; self.m.body_mass[bid] = mass
@@ -179,11 +200,12 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
     can, bottle = model.objects["g1"], model.objects["g0"]
     support = SupportSurface("table", np.asarray(scene_config.TABLE.support_W, float), 0.0)
     world = World(can, bottle, support, L, all_robot_bodies(robot))
-    pipe = pipeline.PGLPA(robot, method="pglpa_full" if method in ABLATIONS else method
-                          if method.startswith("pglpa") or method == "llm_graph" else "pglpa_stage1",
-                          **ABLATIONS.get(method, {}))
+    pipe = pipeline.PGLPA(robot, method="pglpa_full" if method in ABLATIONS else ARB[method] if method in ARB
+                          else method if method.startswith("pglpa") or method == "llm_graph" else "pglpa_stage1",
+                          **({"reflex": False} if method in ARB else ABLATIONS.get(method, {})))
     filt = {"g1": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE), "g0": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE)}
     meas = []                                      # (t, id, p, R) noisy sightings
+    views = []                                     # (t, bgr): head frames, kept for vlm_direct2
     T_end = (L["tau_nom"] or 3.0) + horizon_pad
     busy_until, acted, t = 0.0, None, 0.0
     decisions = []
@@ -195,6 +217,8 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
             p, R = world.pose(k)
             if p[2] > -0.05:                       # on the table (a fallen object leaves the view)
                 meas.append((t, k, p + rng.normal(0, POS_NOISE, 3) * [1, 1, 0.3], R))
+        if method == "vlm_direct2":                # the head's frames as they come, for the two-frame variant
+            views.append((t, render_head(world, cam)))
         if acted is not None or t < busy_until:
             continue
         t_obs = t - FRAME_AGE                      # what the robot knows now: sightings up to FRAME_AGE ago
@@ -215,7 +239,10 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
         w0 = time.perf_counter()
         if method == "reactive_ttc":
             res = pipeline.reactive_ttc(b, robot)
-        elif method == "vlm_direct":
+        elif method == "vlm_direct2" and len(views) > 3:
+            res = baselines.vlm_direct({"bgr": views[-1][1], "K": np.asarray(cam["K"])}, np.asarray(cam["T_WC"]),
+                                       robot, b, prev={"bgr": views[-4][1], "dt": views[-1][0] - views[-4][0]})
+        elif method.startswith("vlm_direct"):
             res = baselines.vlm_direct({"bgr": render_head(world, cam), "K": np.asarray(cam["K"])},
                                        np.asarray(cam["T_WC"]), robot, b)
         else:
@@ -242,7 +269,7 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
     p, _ = world.pose("g1")
     fell = p[2] < -0.05
     out = {"fell": bool(fell), "touched_bottle": world.touched}
-    success = {"S1": not fell, "S4": not fell, "S2": not world.touched, "S3": acted is None}[scen]
+    success = {"S1": not fell, "S1L": not fell, "S4": not fell, "S2": not world.touched, "S3": acted is None}[scen]
     return {"scenario": scen, "method": method, "launch": L, "acted": acted, "outcome": out, "success": success,
             "decisions": decisions,
             "calls": pipe.calls if method not in ("reactive_ttc", "vlm_direct") else None}
@@ -257,6 +284,7 @@ def main():
     ap.add_argument("--robot", type=Path, default=Path.home() / "pglpa_trials" / "robot_pose_1201.json")
     ap.add_argument("--out", type=Path, default=Path.home() / "pglpa_trials" / "sim_1201")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ready", action="store_true", help="hands start hovering over the edge, not folded")
     a = ap.parse_args()
     model = SceneModel.load(a.model)
     robot, cam = load_robot(a.robot)
@@ -264,11 +292,11 @@ def main():
     log = open(a.out / "trials.jsonl", "a")
     table = {}
     for scen in a.scenarios.split(","):
-        rng = np.random.default_rng(a.seed + int(scen[1:]) * 1000)   # str hash() differs per process
+        rng = np.random.default_rng(a.seed + SEED_OF[scen] * 1000)   # str hash() differs per process
         launches = [launch(scen, rng, model.objects["g1"], model.objects["g0"],
                            SupportSurface("table", np.asarray(scene_config.TABLE.support_W, float), 0.0))
                     for _ in range(a.n)]
-        robot, cam = load_robot(a.robot, ROBOT_FWD.get(scen, 0.0))
+        robot, cam = load_robot(a.robot, ROBOT_FWD.get(scen, 0.0), a.ready)
         for method in a.methods.split(","):
             for i, L in enumerate(launches):       # every method meets the same launches
                 r = run_trial(scen, method, L, model, robot, cam, np.random.default_rng(1000 + i))

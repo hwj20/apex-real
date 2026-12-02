@@ -36,21 +36,25 @@ def _api_key() -> str:
 
 
 def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float = 15.0,
-              image_jpg: bytes | None = None) -> tuple[dict, str, float]:
+              image_jpg: bytes | list[bytes] | None = None) -> tuple[dict, str, float]:
     """(parsed answer, raw text, seconds). The schema is enforced by the server (structured outputs). image_jpg:
-    one image for the vision-language model to see with the prompt (the VLM-direct baseline)."""
+    one image, or several in order, for the vision-language model to see with the prompt (the VLM-direct baseline)."""
     t = time.perf_counter()
     content = prompt
     if image_jpg is not None:
         import base64
+        imgs = [image_jpg] if isinstance(image_jpg, bytes) else list(image_jpg)
         content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,"
-                                                              + base64.b64encode(image_jpg).decode()}},
-                   {"type": "text", "text": prompt}]
+                                                              + base64.b64encode(j).decode()}} for j in imgs]
+        content.append({"type": "text", "text": prompt})
     r = requests.post(f"{URL}/chat/completions", headers={"Authorization": f"Bearer {_api_key()}"},
                       json={"model": MODEL, "max_tokens": max_tokens, "temperature": 0,
                             "messages": [{"role": "user", "content": content}],
                             "response_format": {"type": "json_schema",
-                                                "json_schema": {"name": "answer", "schema": schema}}},
+                                                "json_schema": {"name": "answer", "schema": schema}},
+                            # the JSON grammar allows any run of whitespace, and now and then the model fills its
+                            # whole token budget with newlines (12/1: ~2 s lost and an unreadable reply)
+                            "guided_whitespace_pattern": " ?"},
                       timeout=timeout)
     r.raise_for_status()
     raw = r.json()["choices"][0]["message"]["content"]

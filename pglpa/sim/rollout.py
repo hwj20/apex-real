@@ -133,6 +133,9 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
     variants: several robot motions (each a list of RobotBody, [] = do nothing), every one rolled out on the same N
     belief samples, all in one batched call -> a list of Rollouts, one per variant. Without it: robot is the one
     variant and one Rollouts comes back."""
+    # one rollout is the belief's mean, not one random draw (12/1 sim: with the fixed seed the N=1 ablation rolled
+    # the same off-mean draw every tick and saw no knock in any of 30 S2 trials)
+    nominal = nominal or n == 1
     single = variants is None
     variants = [list(robot)] if single else [list(v) for v in variants]
     rng = np.random.default_rng(seed)

@@ -46,18 +46,27 @@ def _ray_to_plane(T_WC, K, uv, h):
     return o + d * (h - o[2]) / d[2]
 
 
-def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=None) -> StepResult:
+def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=None, prev: dict | None = None,
+               ) -> StepResult:
+    """prev: an earlier frame {'bgr', 'dt' (s before `frame`)}: the two-frame variant, which can see motion (12/1 sim:
+    from one frame the model answered 'the objects are stationary' in all 120 trials and never acted)."""
     T = StageTimer()
     bgr = frame["bgr"]
     h, w = bgr.shape[:2]
+    jpg = lambda im: cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()    # noqa: E731
+    prompt = PROMPT.format(w=w, h=h)
+    images = jpg(bgr)
+    if prev is not None:
+        prompt = (f"Two views from the same camera: the first was taken {prev['dt']:.1f} s before the second, which "
+                  "is the view now; compare them to see what is moving. Pixels refer to the second image. ") + prompt
+        images = [jpg(prev["bgr"]), jpg(bgr)]
     with T("llm"):
         try:
-            ans, raw, dt = llm.chat_json(PROMPT.format(w=w, h=h), SCHEMA, max_tokens=300,
-                                         image_jpg=cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes())
+            ans, raw, dt = llm.chat_json(prompt, SCHEMA, max_tokens=300, image_jpg=images)
         except ValueError as e:                        # 12/1: a reply cut off mid-JSON: no decision this tick
             return StepResult(Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),
                               None, llm_record={"error": str(e)[:300]}, timing=T.records)
-    rec = {"prompt": PROMPT.format(w=w, h=h), "raw": raw, "parsed": ans, "latency_s": dt, "model": llm.MODEL}
+    rec = {"prompt": prompt, "raw": raw, "parsed": ans, "latency_s": dt, "model": llm.MODEL}
     if not ans["intervene"]:
         return StepResult(Decision(False, ans["reason"], None, path="dismiss_llm"), None, llm_record=rec,
                           timing=T.records)
