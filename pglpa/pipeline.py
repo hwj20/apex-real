@@ -60,7 +60,12 @@ class PGLPA:
         if not scr.candidates:                        # nothing the robot can reach: asking the LLM only loses time
             return StepResult(Decision(False, "no reachable action", None, path="dismiss_stage1"), None, sub, scr,
                               timing=T.records)
-        viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates)]
+        # an action that does not lower the harm the rollouts see is no action (12/1 sim: reflexes fired with
+        # margins of -0.4 to -3 s, every rollout still harmed, and the arm swung for nothing)
+        viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates) if o.p_harm < scr.p_null - 1e-9]
+        if not viable:
+            return StepResult(Decision(False, f"no action lowers the harm ({scr.p_null:.0%})", None,
+                                       path="dismiss_stage1"), None, sub, scr, timing=T.records)
         if self.reflex and viable and max(o.time_margin for _, _, o in viable) < LLM_EXPECTED:
             clean = [v for v in viable if not v[2].side_effects] or viable
             i, a, o = min(clean, key=lambda v: (v[2].p_harm, -v[2].time_margin))

@@ -30,7 +30,7 @@ from pglpa.types import ObjectBelief, SceneBelief, SupportSurface, to_jsonable  
 
 DT_PERCEPT = 0.1          # s between depth frames (the head's measured ~10 Hz)
 FRAME_AGE = 0.25          # s from exposure to the belief (M1, 11/29)
-S2_BOTTLE = (0.22, -0.21)  # W: where S2 stands the bottle (in reach of the right arm; the real setup does the same)
+S2_BOTTLE = (0.25, -0.25)  # W: where S2 stands the bottle (in reach of the right arm; the real setup does the same)
 POS_NOISE = 0.006         # m, the Gaussian tracker's position jitter (12/1 push 4)
 TRUE_MASS = {"can": 0.30, "bottle": 0.40}
 METHODS = ("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct")
@@ -52,9 +52,11 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
     """Start pose, velocity and the launched object's label for one trial of a scenario (W, the table frame)."""
     edge_y = float(support.polygon[:, 1].min())                  # the drop edge, on the robot's side
     if scen in ("S1", "S4"):
-        x0 = rng.uniform(0.24, 0.40) if scen == "S1" else rng.uniform(0.70, 0.88)
+        # S4: where the edge is just beyond the right arm (x 0.62-0.72; it reaches the edge up to x ~0.59): one
+        # 0.15 m base step brings it in. The base is slow (0.1 m/s), so the can is too: tau 4-6 s
+        x0 = rng.uniform(0.24, 0.40) if scen == "S1" else rng.uniform(0.62, 0.72)
         y0 = rng.uniform(-0.02, 0.05)
-        tau = rng.uniform(1.5, 3.5) if scen == "S1" else rng.uniform(3.5, 5.5)
+        tau = rng.uniform(1.5, 3.5) if scen == "S1" else rng.uniform(4.0, 6.0)
         head = np.radians(-90 + rng.uniform(-10, 10))
         v = (y0 - edge_y) / tau / max(0.3, -np.sin(head))
         return {"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label, "tau_nom": tau}
