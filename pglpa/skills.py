@@ -65,7 +65,9 @@ def t_move(robot: RobotPose, arm: str, p) -> float:
 # S4 (12/1): a point out of the arm's reach is reached by sliding the base sideways along its own y axis (the table
 # edge it faces) while the arm goes to its pose (the same joint goal wherever the base is): the slower of the two
 # sets the time. (One after the other took 3.4 s for a 0.15 m step and lost S4 cans that fall in 4-6 s.) The base is slow: 0.12 m took 1.7 s, 0.30 m 3.5 s (11/29-12/1 logs).
-BASE_SHIFTS = (0.15, -0.15, 0.30, -0.30)               # m, + = the robot's left
+# 12/2: every 5 cm up to 30 (was 15 and 30 only: a point 2 cm beyond a 15 cm step's reach cost a 30 cm one, 3.5 s
+# instead of 2.5, and with it the can)
+BASE_SHIFTS = tuple(s * k * 0.05 for k in range(1, 7) for s in (1, -1))     # m, + = the robot's left
 BASE_SPEED, BASE_START = 0.10, 0.5                     # m/s, s (ramp and command overhead)
 
 
