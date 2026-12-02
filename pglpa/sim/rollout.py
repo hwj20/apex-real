@@ -255,8 +255,11 @@ def _events(belief, bodies, tracks, robot, robot_tracks, i, times) -> list[Event
             if k2 == k or (k2 in bodies and k2 < k):
                 continue
             Q = tracks[k2][i] if k2 in bodies else np.repeat(o2.p[None], len(P), 0)
-            gap = np.linalg.norm(P - Q, axis=1) - o.geom.radius_xy() - o2.geom.radius_xy()
-            hit = gap < CONTACT_EPS
+            # side by side in the table plane, overlapping in height: the 3-D centre distance counted a lying can
+            # (centre 3 cm up) meeting a standing bottle (centre 9 cm up) as 6 cm apart, so no knock was ever
+            # seen (12/1 sim, S2: harm in 0 % of futures while every rollout drove the can into the bottle)
+            gap = np.linalg.norm((P - Q)[:, :2], axis=1) - o.geom.radius_xy() - o2.geom.radius_xy()
+            hit = (gap < CONTACT_EPS) & (np.abs(P[:, 2] - Q[:, 2]) < o.geom.bottom() + o2.geom.bottom())
             if hit.any():
                 j = int(np.argmax(hit))
                 V2 = np.gradient(Q, times, axis=0) if k2 in bodies else np.zeros_like(V)

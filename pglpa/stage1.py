@@ -95,8 +95,14 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         track = R0.tracks[hazard].mean(axis=0)
         H = min(horizon, tau + 0.5)
         obj = belief.by_id(hazard)
+        # only the hopeless are dropped here: an action still on its way when the LATEST harmful future has
+        # happened. Whether one that arrives late in some futures (or sweeps the path on its way) helps is the
+        # rollouts' call (12/1 sim: cut at the early quantile, every S1 block was dropped while the same block,
+        # executed by Reactive-TTC, saved the can 3/3).
+        late = max((min(h, key=lambda e: e.t).t for h in (harm_events(ev, weights, belief) for ev in R0.events) if h),
+                   default=tau)
         acts = [a for a in skills.candidates(robot, track, R0.times, tau, obj.geom.radius_xy())
-                if tau - (skills.T_PLAN + a.t_exec) > 0]
+                if late - (skills.T_PLAN + a.t_exec) > 0]
         bodies = [skills.body_for(robot, a) for a in acts]
         Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed, variants=[[bd] for bd in bodies]) if acts else []
         for a, body, R in zip(acts, bodies, Rs):
