@@ -7,6 +7,7 @@ nothing and then every candidate, and the language model decides every time from
     llm_state      APEX's baseline: the language model gets the state as text and names the skill call itself
     vlm_direct     a vision-language model gets the head image and names the skill call (vlm_direct2: two frames)
     reactive_ttc   a fixed time-to-contact rule
+    none           never acts (what happens by itself)
     pglpa_nodesc   as pglpa, but the prompt lacks the candidates' outcome numbers (they are still physics-screened)
   not the paper's method (kept for the 12/1 study): pglpa_reflex (reflex path), pglpa_full (reflex + Stage II),
   no_trigger, n1, n4, n16 (variants of pglpa_reflex).
@@ -26,7 +27,7 @@ PIPE = {  # name -> PGLPA(...) arguments
     "n1": dict(method="pglpa_full", n_samples=1), "n4": dict(method="pglpa_full", n_samples=4),
     "n16": dict(method="pglpa_full", n_samples=16),
 }
-OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc")
+OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc", "none")
 NAMES = tuple(PIPE) + OTHER
 
 
@@ -56,6 +57,8 @@ class Method:
 
     def step(self, obs) -> pipeline.StepResult:
         n = self.name
+        if n == "none":                          # the robot never steps in: what happens by itself
+            return pipeline.StepResult(pipeline.Decision(False, "never acts", None, path="dismiss_graph"), None)
         if n == "reactive_ttc":
             return pipeline.reactive_ttc(obs.belief, self.robot)
         if n == "llm_state":

@@ -8,13 +8,14 @@ Image methods get the scene drawn from the head camera. Scenes and launches are 
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from .. import api, skills
+from .. import api, llm, skills
 from ..perception.apriltag import CVFilter
 from ..perception.gaussian import Q_ACC
 from ..sim import rollout
@@ -199,6 +200,10 @@ class SimBackend:
         like = {"g1": model.objects["g1"], "g0": model.objects["g0"]}
         like.update({e["id"]: model.objects["g1"] for e in L.get("extra", [])})
         labels = {"g1": L["label"], "g0": model.objects["g0"].label, **{e["id"]: e["label"] for e in L.get("extra", [])}}
+        for k in self.world.ids:                       # a thing called otherwise than the scanned one gets the
+            if labels[k] != like[k].label:             # language model's mass and friction ranges for its own name
+                ph = llm.physics_ranges(labels[k])
+                like[k] = dataclasses.replace(like[k], mass_range=tuple(ph["mass"]), friction_range=tuple(ph["friction"]))
         self.things = {k: (labels[k], like[k]) for k in self.world.ids}
         self.filt = {k: CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE) for k in self.world.ids}
         self.meas, self.views = [], []                 # (t, id, p, R) noisy sightings; (t, bgr) head frames
@@ -206,7 +211,6 @@ class SimBackend:
         self.per, self.buf = None, []
         if perception == "gaussian":
             import copy
-            import dataclasses
             from ..perception import gaussian as G
             from .. import scene_config
             mine = copy.copy(model)                    # the scene model with this trial's names for its objects
