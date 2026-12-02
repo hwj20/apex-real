@@ -63,17 +63,27 @@ def main():
                   + (f"  sim {st.mean(c['sim'] for c in calls):.1f} llm {st.mean(c['llm'] for c in calls):.2f}" if calls else "")
                   + (f"  cmd {st.median(r['acted']['t'] for r in A):.2f} s" if A else "")
                   + (f"  stage1 med {st.median(comp):.2f} p90 {sorted(comp)[int(.9 * len(comp))]:.2f} s" if comp else ""))
-    print("\nFisher exact, pglpa_full vs each (two-sided p)")
+    ref = "pglpa" if "pglpa" in methods else "pglpa_full"
+    print(f"\nFisher exact, {ref} vs each (two-sided p)")
+    haz = [s for s in SCEN if s not in ("S3", "S5B", "S2X")]
     for other in methods:
-        if other == "pglpa_full":
+        if other == ref:
             continue
         out = []
-        for s in SCEN:
-            A, B = C.get((s, "pglpa_full")), C.get((s, other))
+        for name, group in [(s, (s,)) for s in SCEN] + [("hazards", haz)]:
+            A = [r for s in group for r in C.get((s, ref), [])]
+            B = [r for s in group for r in C.get((s, other), [])]
             if A and B:
                 a, b = sum(r["success"] for r in A), sum(r["success"] for r in B)
-                out.append(f"{s} {a}/{len(A)} vs {b}/{len(B)} p={fisher(a, len(A) - a, b, len(B) - b):.3g}")
-        print(" ", other.ljust(13), "; ".join(out))
+                out.append(f"{name} {a}/{len(A)} vs {b}/{len(B)} p={fisher(a, len(A) - a, b, len(B) - b):.3g}")
+        print(" ", other.ljust(15), "; ".join(out))
+    print("\nS2X: launches that would knock the bottle, prevented | launches that pass it, left alone")
+    for m in methods:
+        R = C.get(("S2X", m))
+        if R:
+            H = [r for r in R if r["launch"]["harmful"]]
+            B = [r for r in R if not r["launch"]["harmful"]]
+            print(" ", m.ljust(15), f"{sum(r['success'] for r in H)}/{len(H)} | {sum(r['success'] for r in B)}/{len(B)}")
     print("\nS1 + S1L by nominal time to the edge")
     for m in methods:
         R = (C.get(("S1", m)) or []) + (C.get(("S1L", m)) or [])
