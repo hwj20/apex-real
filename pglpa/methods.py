@@ -1,0 +1,78 @@
+"""Every method of the paper behind one call: make(name).begin(robot); then step(obs) -> pipeline.StepResult (12/2).
+
+The paper's method (12/2, as in APEX with a do-nothing test): the graph picks the risky pairs, physics rolls out doing
+nothing and then every candidate, and the language model decides every time from those outcomes.
+
+    pglpa          graph -> rollouts -> the language model chooses from the rollout outcomes (no reflex, no Stage II)
+    llm_state      APEX's baseline: the language model gets the state as text and names the skill call itself
+    vlm_direct     a vision-language model gets the head image and names the skill call (vlm_direct2: two frames)
+    reactive_ttc   a fixed time-to-contact rule
+    pglpa_nodesc   as pglpa, but the prompt lacks the candidates' outcome numbers (they are still physics-screened)
+  not the paper's method (kept for the 12/1 study): pglpa_reflex (reflex path), pglpa_full (reflex + Stage II),
+  no_trigger, n1, n4, n16 (variants of pglpa_reflex).
+"""
+from __future__ import annotations
+
+from . import baselines, pipeline, skills
+
+PIPE = {  # name -> PGLPA(...) arguments
+    "pglpa": dict(method="pglpa_stage1", reflex=False),
+    "pglpa_nodesc": dict(method="llm_graph", reflex=False),
+    "pglpa_notrigger": dict(method="pglpa_stage1", reflex=False, graph_trigger=False),
+    "pglpa_reflex": dict(method="pglpa_stage1"),
+    "pglpa_full": dict(method="pglpa_full"),
+    "no_trigger": dict(method="pglpa_full", graph_trigger=False),
+    "no_reflex": dict(method="pglpa_full", reflex=False),
+    "n1": dict(method="pglpa_full", n_samples=1), "n4": dict(method="pglpa_full", n_samples=4),
+    "n16": dict(method="pglpa_full", n_samples=16),
+}
+OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc")
+NAMES = tuple(PIPE) + OTHER
+
+
+class Method:
+    def __init__(self, name: str):
+        if name not in NAMES:
+            raise ValueError(f"unknown method {name}: one of {NAMES}")
+        self.name, self.robot, self.pipe = name, None, None
+        self.stage1_s = skills.STAGE1_S          # the planner's estimate of its own time, kept from trial to trial
+        self.needs_images = name.startswith("vlm")
+
+    def begin(self, robot: skills.RobotPose) -> "Method":
+        """A new trial with the robot standing at `robot`."""
+        self.robot = robot
+        if self.name in PIPE:
+            self.pipe = pipeline.PGLPA(robot, **PIPE[self.name])
+            self.pipe.stage1_s = self.stage1_s
+        return self
+
+    @property
+    def calls(self):
+        return self.pipe.calls if self.pipe is not None else None
+
+    @property
+    def weights(self):
+        return self.pipe.weights if self.pipe is not None else None
+
+    def step(self, obs) -> pipeline.StepResult:
+        n = self.name
+        if n == "reactive_ttc":
+            return pipeline.reactive_ttc(obs.belief, self.robot)
+        if n == "llm_state":
+            return baselines.llm_state(obs.belief, self.robot)
+        if n.startswith("vlm"):
+            prev = None
+            if n == "vlm_direct2":
+                e = obs.earlier() if obs.earlier is not None else None
+                if e is None:                    # no earlier frame yet: nothing to compare
+                    return pipeline.StepResult(pipeline.Decision(False, "waiting for a second frame", None,
+                                                                 path="dismiss_graph"), None)
+                prev = {"bgr": e[0], "dt": e[1]}
+            return baselines.vlm_direct({"bgr": obs.image(), "K": obs.K}, obs.T_WC, self.robot, obs.belief, prev=prev)
+        res = self.pipe.step(obs.belief)
+        self.stage1_s = self.pipe.stage1_s
+        return res
+
+
+def make(name: str) -> Method:
+    return Method(name)

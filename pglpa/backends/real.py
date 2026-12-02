@@ -1,0 +1,155 @@
+"""The real robot behind api.Backend (12/2; the live loop of scripts/s1_run.py).
+
+observe(): one head RGB-D frame from the Pi (stamped on the workstation's clock) through the perception backend
+(the Gaussian scene model, markerless; 'apriltag' is the offline oracle). act(): the executor moves the arm (and the
+base) with a re-check every perception tick - only with arm=True, otherwise the decision is logged and nothing moves
+(a dry run). finish(): the ground-truth webcam's recording labels the outcome. Everything is logged per plan §7
+into ~/pglpa_trials/trial_<id>/.
+
+Only run with arm=True when someone is watching (the user's rule: no arm motion unattended).
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / "xlr"))
+
+from .. import api, exec as X, graph, gt, scene_config, stage1      # noqa: E402
+from ..sim import rollout                                            # noqa: E402
+from ..timing import now, pi_to_ws, sync_pi                          # noqa: E402
+from ..trial_log import Trial                                        # noqa: E402
+from ..types import to_jsonable                                      # noqa: E402
+
+
+def screen_record(scr) -> dict:
+    return {"p_null": scr.p_null, "tau": scr.tau, "hazard": scr.hazard, "seconds": scr.seconds,
+            "candidates": [{"action": to_jsonable(a), "outcome": to_jsonable(o)} for a, o in scr.candidates]}
+
+
+class RealBackend:
+    def __init__(self, obj: str, model_dir: Path, arm: bool = False, perception: str = "gaussian", width: int = 1280,
+                 gt_cam: int | None = 0, seconds: float = 10.0, locate_s: float = 8.0, **meta):
+        from xlerobot_api import client
+        self.r = client.XLeRobot()
+        if perception == "gaussian":
+            from ..perception.gaussian import GaussianPerception, SceneModel
+            self.per = GaussianPerception(SceneModel.load(model_dir), scene_config.TABLE)
+        else:
+            from ..perception.apriltag import AprilTagPerception
+            self.per = AprilTagPerception(scene_config.with_llm_physics(scene_config.OBJECTS), scene_config.TABLE)
+        self.obj, self.model_dir, self.arm, self.width = obj, model_dir, arm, width
+        self.trial = Trial(None, object=obj, arm=arm, backend=perception, setup=scene_config.describe(), **meta)
+        self.state0 = self.r.state()
+        self.timing, self.frames, self.latest, self.seen = [], [], None, None
+        self.ex, self.method = None, None
+        self.stop, self.stats, self.gtt = threading.Event(), {}, None
+        if gt_cam is not None:
+            self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats), daemon=True)
+            self.gtt.start(); time.sleep(1.5)              # the webcam's exposure settles
+        off = sync_pi()                                    # the Pi stamps frames on its own clock (65 ms off on 11/29)
+        self.trial.meta["clock_offset"] = off
+        self.robot = None
+        t_give_up = now() + locate_s                       # where the robot stands: the first frames' camera pose
+        while self.robot is None and now() < t_give_up:
+            self.observe()
+        if self.robot is None:
+            raise RuntimeError("the head camera could not be located on the table (corner tags in view?)")
+        self.until = now() + seconds                       # the trial's clock is the workstation's
+
+    def now(self) -> float:
+        return now()
+
+    def observe(self):
+        t_req = now()
+        f = self.r.rgbdt(self.width)
+        f["t"] = pi_to_ws(f["t"])
+        self.timing.append({"stage": "frame", "t0": t_req, "t1": now(), "dt": now() - t_req, "age": now() - f["t"]})
+        self.trial.frame(f)
+        t0 = now()
+        b = self.per.update(f)
+        self.timing.append({"stage": "perception", "t0": t0, "t1": now(), "dt": now() - t0})
+        if self.per.T_WC is None:
+            return None
+        if self.robot is None:
+            self.robot = X.robot_pose(self.per.T_WC, tuple(f["head"]), self.state0)
+            self.trial.meta["T_W_body"] = self.robot.T_W_body.tolist(); self.trial.write("meta.json", self.trial.meta)
+        self.trial.append("beliefs.jsonl", b)
+        self.latest = b
+        self.frames = (self.frames + [(f["t"], f["bgr"])])[-8:]
+        F = list(self.frames)
+
+        def earlier():                                     # the newest frame at least 0.25 s before this one
+            old = [(t, im) for t, im in F[:-1] if F[-1][0] - t >= 0.25]
+            return (old[-1][1], F[-1][0] - old[-1][0]) if old else None
+        return api.Obs(b, self.per.T_WC, f["K"], image=lambda: f["bgr"], earlier=earlier)
+
+    def spent(self, seconds: float) -> None:               # the time has passed by itself
+        pass
+
+    def log_step(self, obs, res, compute: float) -> None:
+        """run_trial's on_step: the per-tick records of plan §7."""
+        tr, stamp = self.trial, obs.belief.stamp
+        self.timing.extend(res.timing)
+        if res.stage2_record is not None:
+            tr.append("stage2.jsonl", {"stamp": stamp, **res.stage2_record})
+        tr.append("graph.jsonl", {"stamp": stamp, "r_t": res.sub.r_t if res.sub else None,
+                                  "edges": to_jsonable(res.sub.edges if res.sub else []),
+                                  "decision": to_jsonable(res.decision), "compute": compute})
+        if res.screen is not None:
+            tr.append("stage1.jsonl", {"stamp": stamp, **screen_record(res.screen)})
+        if res.llm_record is not None:
+            tr.append("llm.jsonl", {**res.llm_record, "decision": to_jsonable(res.decision)})
+        if res.action is None and res.decision.path != "dismiss_graph":
+            print(res.decision.path, res.decision.reason, flush=True)
+
+    def _still_harmful(self):
+        """On a new belief since the last call: does the do-nothing future still harm? None = no new tick yet."""
+        b = self.latest
+        if b is None or b is self.seen:
+            return None
+        self.seen = b
+        w = self.method.weights if self.method is not None and self.method.weights is not None else graph.Weights()
+        sub = graph.risk_graph(b, w)
+        dyn = [x for x in sub.bodies if any(o.id == x for o in b.objects)]
+        if not dyn:
+            return False
+        R = rollout.run(b, dyn, n=8, horizon=graph.HORIZON)
+        p, _, _ = stage1._p_and_tau(R, w, b)
+        self.trial.append("exec.jsonl", {"t": now(), "recheck_p_null": p})
+        return p >= stage1.ETA
+
+    def act(self, action, method=None) -> None:
+        self.method = method
+        self.trial.write("decision.json", {"t": now(), "action": to_jsonable(action)})
+        print("ACT", action.skill, action.arm, "(moving)" if self.arm else "(dry run: nothing moves)", flush=True)
+        if self.arm:
+            self.ex = X.Executor(self.r, log=lambda rec: self.trial.append("exec.jsonl", rec))
+            self.ex.start(action, self.robot, self._still_harmful)
+
+    def finish(self, scenario: str, acted) -> dict:
+        if self.ex is not None:
+            self.ex.thread.join(10)
+            self.trial.write("exec_result.json", self.ex.result)
+        self.trial.write("timing.json", self.timing)
+        time.sleep(1.0)                                    # the fall, if any, finishes on camera
+        self.stop.set()
+        out = {"fell": None, "touched": None}
+        if self.gtt is not None:
+            self.gtt.join(5)
+            self.trial.meta.update(**self.stats)
+            try:                                           # labelled from the ground-truth camera, no operator
+                res = gt.outcome(self.trial.dir, self.obj, self.model_dir, scene_config.TABLE, "S1")
+                ev = [e["event"] for e in res.get("all", [])]
+                out = {"fell": "fall" in ev, "touched": any(e.startswith("contact") for e in ev), "events": ev}
+            except Exception as e:                         # noqa: BLE001 - keep the trial; label it later (e1_label)
+                out["error"] = f"{type(e).__name__}: {e}"
+        end = {"outcome": out, "success": api.success(scenario, out, acted)}
+        self.trial.meta["scenario"] = scenario
+        self.trial.write("meta.json", self.trial.meta)
+        self.trial.write("outcome.json", {**end, "labelled_by": "gt_cam_auto", "t": time.time()})
+        self.dir = self.trial.dir
+        self.trial.close()
+        return {**end, "trial": str(self.dir), "exec": self.ex.result if self.ex else None}

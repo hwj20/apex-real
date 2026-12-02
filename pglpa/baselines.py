@@ -88,3 +88,73 @@ def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=No
         return StepResult(Decision(True, ans["reason"] + " [out of reach: not executed]", None, path="full"), None,
                           llm_record=rec, timing=T.records)
     return StepResult(Decision(True, ans["reason"], 0, path="full"), a, llm_record=rec, timing=T.records)
+
+
+# ---------------------------------------------------------------- LLM on the state, no simulation (APEX's baseline)
+STATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intervene": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 300},
+        "arm": {"type": "string", "enum": ["left", "right"]},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+    },
+    "required": ["intervene", "reason", "arm", "x", "y"],
+}
+
+STATE_PROMPT = (
+    "You control a two-armed robot standing at a table. The robot is busy with its own task. If something on the "
+    "table is about to come to harm (falling off the table, being hit by another object), it can step in with one "
+    "skill:\n- BLOCK(arm, x, y): lower one arm onto the table so that the forearm, a bar about {bar:.2f} m long lying "
+    "across the object's path, stops a moving object at the point (x, y).\n"
+    "An arm reaches points within {reach:.2f} m of its shoulder. After the command it starts moving {start:.2f} s later "
+    "and its hand travels at {speed:.2f} m/s from where it rests; this answer itself takes about a second.\n\n"
+    "Current state (metres and metres per second, in the table's frame; z is up):\n{state}\n\n"
+    "Should the robot step in? Answer intervene (true/false), a one-sentence reason, and the call: the arm and the "
+    "point (x, y) on the table (they are ignored if intervene is false).")
+
+
+def state_text(belief, robot: skills.RobotPose) -> str:
+    """The scene as numbers: what a method without a simulator has to reason from."""
+    L = []
+    for s in belief.supports:
+        L.append(f"Table top '{s.name}', corners (x, y): " + ", ".join(f"({p[0]:.2f}, {p[1]:.2f})" for p in s.polygon)
+                 + ". Anything whose centre passes an edge falls to the floor.")
+    f = robot.T_W_body[:3, 0]
+    L.append(f"The robot stands at ({robot.T_W_body[0, 3]:.2f}, {robot.T_W_body[1, 3]:.2f}) facing the direction "
+             f"({f[0]:.2f}, {f[1]:.2f}).")
+    for arm in ("left", "right"):
+        sh, r = robot.shoulders_W[arm], robot.rest_W[arm]
+        L.append(f"Its {arm} arm: shoulder at ({sh[0]:.2f}, {sh[1]:.2f}), hand resting at ({r[0]:.2f}, {r[1]:.2f}, "
+                 f"{r[2]:.2f}).")
+    for o in belief.objects:
+        v = o.twist_W[:3]
+        size = ", ".join(f"{x:.3f}" for x in o.geom.size)
+        L.append(f"Object '{o.label}' (id {o.id}; a {o.geom.kind}, size {size}): centre at ({o.p[0]:.2f}, {o.p[1]:.2f}, "
+                 f"{o.p[2]:.2f}), velocity ({v[0]:.2f}, {v[1]:.2f}).")
+    return "\n".join(L)
+
+
+def llm_state(belief, robot: skills.RobotPose) -> StepResult:
+    """The language model with the state as text and no rollouts: it has to work out by itself whether harm is
+    coming, where and when, and name the arm and the point. The same skill, reach check and executor as the others."""
+    T = StageTimer()
+    prompt = STATE_PROMPT.format(bar=2 * skills.BARRIER_HALF[0], reach=skills.REACH, start=skills.ARM_START,
+                                 speed=skills.ARM_SPEED, state=state_text(belief, robot))
+    with T("llm"):
+        try:
+            ans, raw, dt = llm.chat_json(prompt, STATE_SCHEMA, max_tokens=300)
+        except ValueError as e:
+            return StepResult(Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),
+                              None, llm_record={"error": str(e)[:300]}, timing=T.records)
+    rec = {"prompt": prompt, "raw": raw, "parsed": ans, "latency_s": dt, "model": llm.MODEL}
+    if not ans["intervene"]:
+        return StepResult(Decision(False, ans["reason"], None, path="dismiss_llm"), None, llm_record=rec,
+                          timing=T.records)
+    arm, p = ans["arm"], np.array([ans["x"], ans["y"], skills.BLOCK_Z])
+    a = Action("BLOCK", {"point": p.tolist()}, skills.t_move(robot, arm, p), arm)
+    if not skills.feasible(robot, a):
+        return StepResult(Decision(True, ans["reason"] + " [out of reach: not executed]", None, path="full"), None,
+                          llm_record=rec, timing=T.records)
+    return StepResult(Decision(True, ans["reason"], 0, path="full"), a, llm_record=rec, timing=T.records)
