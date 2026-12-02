@@ -39,7 +39,9 @@ TRUE_MASS = {"can": 0.30, "bottle": 0.40}
 METHODS = ("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct")
 SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5}
 ABLATIONS = {"no_trigger": {"graph_trigger": False}, "n1": {"n_samples": 1}, "no_reflex": {"reflex": False},   # Table IV
-             "n4": {"n_samples": 4}, "n8": {"n_samples": 8}}       # 12/1: the mean-state N=1 did as well as N=16
+             "n4": {"n_samples": 4}, "n8": {"n_samples": 8}, "n16": {"n_samples": 16}}     # the sample sweep
+STAGE1_S = {}             # method -> Stage I's running mean time, carried from trial to trial: on the robot the planner
+                          # is one long-running process, so its estimate of its own delay is warm, not the 0.45 s prior
 # arbitration forced (no reflex) for the two reduced variants too: the only setting where the language model's choice
 # with / without rollout descriptors, and Stage II, can differ (12/1: in every scenario every intervention was a reflex)
 ARB = {"stage1_arb": "pglpa_stage1", "graph_arb": "llm_graph"}
@@ -203,6 +205,7 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
     pipe = pipeline.PGLPA(robot, method="pglpa_full" if method in ABLATIONS else ARB[method] if method in ARB
                           else method if method.startswith("pglpa") or method == "llm_graph" else "pglpa_stage1",
                           **({"reflex": False} if method in ARB else ABLATIONS.get(method, {})))
+    pipe.stage1_s = STAGE1_S.get(method, pipe.stage1_s)
     filt = {"g1": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE), "g0": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE)}
     meas = []                                      # (t, id, p, R) noisy sightings
     views = []                                     # (t, bgr): head frames, kept for vlm_direct2
@@ -270,9 +273,10 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
     fell = p[2] < -0.05
     out = {"fell": bool(fell), "touched_bottle": world.touched}
     success = {"S1": not fell, "S1L": not fell, "S4": not fell, "S2": not world.touched, "S3": acted is None}[scen]
+    STAGE1_S[method] = pipe.stage1_s
     return {"scenario": scen, "method": method, "launch": L, "acted": acted, "outcome": out, "success": success,
             "decisions": decisions,
-            "calls": pipe.calls if method not in ("reactive_ttc", "vlm_direct") else None}
+            "calls": pipe.calls if method not in ("reactive_ttc", "vlm_direct", "vlm_direct2") else None}
 
 
 def main():
@@ -299,7 +303,7 @@ def main():
         robot, cam = load_robot(a.robot, ROBOT_FWD.get(scen, 0.0), a.ready)
         for method in a.methods.split(","):
             for i, L in enumerate(launches):       # every method meets the same launches
-                r = run_trial(scen, method, L, model, robot, cam, np.random.default_rng(1000 + i))
+                r = run_trial(scen, method, L, model, robot, cam, np.random.default_rng(1000 + i + 7919 * a.seed))
                 log.write(json.dumps(to_jsonable(r)) + "\n"); log.flush()
                 table.setdefault((scen, method), []).append(r["success"])
                 print(scen, method, i, "acted" if r["acted"] else "-", (r["acted"] or {}).get("path", ""),

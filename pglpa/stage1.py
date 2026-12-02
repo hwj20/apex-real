@@ -24,7 +24,8 @@ ETA = 0.3            # p_null below this: no hazard
 TAU_Q = 0.2          # tau = this quantile of the harm times (early: conservative)
 W_HARM = 0.5
 V_HARM = 0.10        # m/s
-N_SAMPLES = 16
+N_SAMPLES = 8         # 12/1 sim sweep on 100 launches x 5 scenarios: N = 1 / 4 / 8 / 16 -> 441 / 433 / 470 / 438 of 500
+                      # (Stage I 0.09 / 0.13 / 0.26 / 0.42 s: at these deadlines 16 samples cost more time than they give)
 
 
 @dataclass
