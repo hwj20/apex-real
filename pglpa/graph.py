@@ -22,8 +22,13 @@ THETA_R = 0.2       # trigger threshold on r_t; an edge with w <= THETA_R (benig
 # 0.25 + Stage I 0.45 (12/1: budget relaxed to the measured 0.42-0.44 s) + LLM p90 1.2 + Stage II 0.3 + arm ~1.0
 # + reserve 0.8 s. With 1.5 s it fired only
 # below 2.4 s, too late for anything but the reflex path.
-W_REF, T_TRIGGER = 0.8, 4.0
-TAU0 = T_TRIGGER / np.log(W_REF / THETA_R)          # 2.9 s
+# 12/2: 5 s. With Gaussian perception in the simulated loop the velocity estimate is steady, and a 4-6 s fall first
+# triggered with 4.0 s left (noisier estimates had triggered earlier by chance): frame age 0.25 + Stage I 0.3 + LLM
+# 0.7-1.2 + arm 1.3-1.5 left a few tenths of a second, and nothing for a base shift (0.15 m at 0.10 m/s: 1.6 s).
+# The budget with the measured arm and the base: 0.25 + 0.3 + 1.2 + 1.5 + 1.6 = 4.85 s. The rollouts and the language
+# model still decide; the trigger only says when to start looking.
+W_REF, T_TRIGGER = 0.8, 5.0
+TAU0 = T_TRIGGER / np.log(W_REF / THETA_R)          # 3.6 s
 D0 = 0.03           # m: a pass closer than this counts as a meeting
 TOP_K = 3
 HORIZON = 6.0       # s: the longest event time the plan designs for (the 'long' level, §2)

@@ -208,7 +208,12 @@ class SimBackend:
         self.filt = {k: CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE) for k in self.world.ids}
         self.meas, self.views = [], []                 # (t, id, p, R) noisy sightings; (t, bgr) head frames
         self.t, self.busy_until = 0.0, 0.0
-        self.per, self.buf = None, []
+        self.per, self.buf, self.harmful = None, [], L.get("harmful")
+        for i in range(5, 0, -1):                      # the resting scene, seen for half a second before the launch
+            for k in self.world.ids:                   # (as live: the object is pushed from rest, so the tracker
+                p, R = self.world.pose(k)              # starts out believing it still; 12/2)
+                if self._in_view(p):
+                    self.meas.append((-i * DT_PERCEPT, k, p + rng.normal(0, POS_NOISE, 3) * [1, 1, 0.3], R))
         if perception == "gaussian":
             import copy
             from ..perception import gaussian as G
@@ -314,4 +319,4 @@ class SimBackend:
         low = {k: bool(self.world.pose(k)[0][2] < -0.05) for k in self.world.ids}
         out = {"fell": low["g1"], "touched": self.world.touched, "touched_bottle": self.world.touched,
                "fell_other": any(v for k, v in low.items() if k not in ("g1", "g0"))}
-        return {"outcome": out, "success": api.success(scenario, out, acted)}
+        return {"outcome": out, "success": api.success(scenario, out, acted, self.harmful)}

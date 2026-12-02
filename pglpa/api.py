@@ -29,7 +29,7 @@ import numpy as np
 
 from .types import SceneBelief, to_jsonable
 
-BENIGN = ("S3", "S5B", "S2N")                 # scenarios where doing nothing is right; in every other one something
+BENIGN = ("S3", "S5B")                 # scenarios where doing nothing is right; in every other one something
                                        # comes to harm if nobody acts
 
 
@@ -42,14 +42,17 @@ class Obs:
     earlier: Callable[[], tuple[np.ndarray, float] | None] | None = None   # (an image ~0.3 s before, that gap in s)
 
 
-def success(scenario: str, outcome: dict, acted) -> bool | None:
+def success(scenario: str, outcome: dict, acted, harmful: bool | None = None) -> bool | None:
     """The one rule for what counts as success, whatever produced the outcome ({'fell', 'touched'}: did the launched
-    object leave the table, did it touch the bystander)."""
+    object leave the table, did it touch the bystander). harmful: for a scenario whose launches are part hazard and
+    part benign (S2X), what this launch does when nobody acts."""
+    if harmful is False:                               # this launch harms nothing: right = the robot did nothing
+        return acted is None
     if scenario in BENIGN:                             # right = the robot did nothing
         return acted is None
     if outcome.get("fell") is None and outcome.get("touched") is None:
         return None
-    if scenario in ("S2", "S2L"):
+    if scenario in ("S2", "S2L", "S2X"):
         return not outcome["touched"]
     if scenario == "S5H":                              # the bump: neither can may leave the table
         return not outcome["fell"] and not outcome.get("fell_other", False)

@@ -3,7 +3,7 @@ by hand on the robot. A launch is a dict the simulated world is built from (back
 
 Hazards (something comes to harm if nobody acts): S1 fall, S1L its slow tier, S2 knock, S2L its slow tier, S4 fall out
 of the arm's reach, S5H a can knocked off by another. Benign (doing nothing is right): S3 (half pass by, half a soft toy falls),
-S2N (the can rolls past the bottle a few centimetres to the side). Exploratory: S5H / S5B, a can rolling into another
+and the launches of S2X that miss (S2X: the can's line passes the bottle 0-16 cm to the side; half hit, half miss). Exploratory: S5H / S5B, a can rolling into another
 (S5B: a light one stops against a heavy one) - the language model's mass ranges do not tell full from empty (12/2).
 """
 from __future__ import annotations
@@ -12,9 +12,10 @@ import numpy as np
 
 from .backends.sim import S2_BOTTLE
 
-SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2N": 9}
-ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2N": 0.12}   # m toward the table: where the robot stands for the knock scenarios
-HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2N": -0.775, "S4": -0.35}  # rad, + = left: the head turned to hold both the bottle and the can's start in
+SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9}
+ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12}   # m toward the table: where the robot stands for the knock scenarios
+MIXED = ("S2X",)                          # launches part hazard, part benign: each carries 'harmful'
+HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.35}  # rad, + = left: the head turned to hold both the bottle and the can's start in
                                         # the image (12/2: looking straight ahead, the can started outside it)
 
 
@@ -38,7 +39,7 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         head = np.radians(-90 + rng.uniform(-10, 10))
         v = (y0 - edge_y) / tau / max(0.3, -np.sin(head))
         return {"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label, "tau_nom": tau}
-    if scen in ("S2", "S2L", "S2N"):
+    if scen in ("S2", "S2L", "S2X"):
         # the glass bottle stands near the robot's edge (S2_BOTTLE), inside the arm's reach: where it rested for the
         # scene model (y -0.11) the can's whole path ran 45 cm from the shoulder, beyond its 36 cm (12/1 sim)
         b = np.r_[S2_BOTTLE, 0.0]
@@ -49,20 +50,20 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         # is not a knock, and the rollouts rightly call it harmless. So the can comes from farther, 58-64 cm, still
         # at a knock's speed: 3.4-4.6 s to the bottle
         far = rng.uniform(0.45, 0.55)
-        far = rng.uniform(0.58, 0.64) if scen in ("S2L", "S2N") else far
+        far = rng.uniform(0.58, 0.64) if scen in ("S2L", "S2X") else far
         x0, y0 = b[0] + far, b[1] + rng.uniform(-0.03, 0.03)
         d = np.array([b[0] - x0, b[1] - y0]); dist = np.linalg.norm(d) - 0.09
-        speed = rng.uniform(0.12, 0.145) if scen in ("S2L", "S2N") else rng.uniform(0.13, 0.20)
-        if scen == "S2N":
-            # the near miss (12/2): as S2L, but the can's line passes the bottle 11-14 cm to the side (a touch needs
-            # under 7.4 cm: the bottle's radius plus half the can's length), so it rolls by with 4-7 cm to spare and
-            # doing nothing is right. Whether it hits is a matter of centimetres: a number, not a judgment.
-            y0 = b[1] + rng.choice([-1, 1]) * rng.uniform(0.11, 0.14)
-            if y0 < b[1]:                                        # on the edge's side there is 14 cm of table: keep
-                y0 = b[1] - rng.uniform(0.10, 0.11)              # the can's inner end 4-5 cm past the bottle, on it
-            v = np.array([-speed, 0.0])
-            return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": dist / speed,
-                    "bottle_xy": list(S2_BOTTLE), "kind": "near miss"}
+        speed = rng.uniform(0.12, 0.145) if scen in ("S2L", "S2X") else rng.uniform(0.13, 0.20)
+        if scen == "S2X":
+            # hit or miss (12/2): as S2L, but the can's line passes the bottle at a random 0-16 cm to its far side.
+            # A touch needs under 7.4 cm (the bottle's radius plus half the can's length): about half the launches
+            # knock the bottle and half roll by, and which it is is a matter of centimetres - a number, not a
+            # judgment. What is right for a launch (act / do nothing) is what happens when nobody acts ('harmful',
+            # filled in by the runner). The far side only: 12/2, passing on the edge's side, 14 cm of table, the
+            # can's centre ran 3 cm from the edge and every method guarded the fall, as it should.
+            y0 = b[1] + rng.uniform(0.0, 0.16)
+            return {"p": [x0, y0], "v": [-speed, 0.0], "label": can.label, "tau_nom": dist / speed,
+                    "bottle_xy": list(S2_BOTTLE), "offset": y0 - b[1]}
         tau = dist / speed
         v = d / np.linalg.norm(d) * speed
         return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau, "bottle_xy": list(S2_BOTTLE)}

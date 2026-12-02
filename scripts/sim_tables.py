@@ -12,7 +12,7 @@ import sys
 from math import comb
 from pathlib import Path
 
-SCEN = ("S1", "S1L", "S2", "S2L", "S4", "S5H", "S3", "S2N", "S5B")
+SCEN = ("S1", "S1L", "S2", "S2L", "S4", "S2X", "S3", "S5H", "S5B")
 
 
 def fisher(a, b, c, d):                      # two-sided exact test on [[a, b], [c, d]]
@@ -46,7 +46,7 @@ def main():
             k = sum(r["success"] for r in R)
             row += f"{k}/{len(R)}".rjust(10)
             al[0] += k; al[1] += len(R)
-            if s not in ("S3", "S5B", "S2N"):
+            if s not in ("S3", "S5B", "S2X"):
                 hz[0] += k; hz[1] += len(R)
         print(m.ljust(14) + row + f"   {hz[0]}/{hz[1]}   {al[0]}/{al[1]}")
     print("\nper method x scenario: acted, paths, no-action failures, sim/llm calls per trial, command time, Stage I time")
