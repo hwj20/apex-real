@@ -64,7 +64,7 @@ def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=No
     uv = np.array([ans["u"], ans["v"]], float)
     arm = ans["arm"]
     if ans["skill"] == "BLOCK":
-        p = _ray_to_plane(T_WC, frame["K"], uv, skills.BARRIER_HALF[2])
+        p = _ray_to_plane(T_WC, frame["K"], uv, skills.BLOCK_Z)
         a = Action("BLOCK", {"point": p.tolist(), "pixel": uv.tolist()}, skills.t_move(robot, arm, p), arm)
     else:
         p = _ray_to_plane(T_WC, frame["K"], uv, skills.PADDLE_HALF[2])

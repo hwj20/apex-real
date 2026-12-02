@@ -32,7 +32,7 @@ def main():
     j = json.loads(a.robot.read_text())
     robot = skills.RobotPose(np.array(j["T_W_body"]), {k: np.array(v) for k, v in j["shoulders_W"].items()},
                              {k: np.array(v) for k, v in j["rest_W"].items()})
-    p = [*map(float, a.point.split(",")), skills.BARRIER_HALF[2]]
+    p = [*map(float, a.point.split(",")), skills.BLOCK_Z]
     act = Action("BLOCK", {"point": p}, skills.t_move(robot, a.arm, p), a.arm)
     if not skills.feasible(robot, act):
         print("no IK for", p); return 1

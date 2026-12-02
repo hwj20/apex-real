@@ -21,6 +21,9 @@ PADDLE_HALF = (0.035, 0.035, 0.04)    # m: the closed gripper, roughly (PUSH)
 # shoulder to the target: an SO-101 arm cannot lay its forearm in any other direction there (11/27: it was a box
 # turned across the motion, which the real arm cannot form). Long axis = local x, along shoulder -> target.
 BARRIER_HALF = (0.10, 0.025, 0.03)
+# the hand's centre this high above the table when blocking: its underside clears the table by ~1.5 cm (12/1: at 3 cm
+# the hand came down onto the table) and it still spans a lying can's centre (3 cm up) and a ball's
+BLOCK_Z = BARRIER_HALF[2] + 0.015
 BARRIER_TIP = 0.03                     # m: the hand's tip this far past the target point
 REACH = 0.36                           # m: shoulder to finger tips, horizontally (UPPER+FORE+HAND 0.356 + the jaw)
 ARM_SPEED = 0.227                      # m/s, M1 12/1 (m1_block): rest -> a block point 0.26 m away settled in 1.25 s
@@ -181,7 +184,7 @@ def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, ta
             k = min(int(np.searchsorted(times, frac * tau)), len(times) - 2)
             v = hazard_track[k + 1] - hazard_track[max(0, k - 5)]
             yaw = float(np.arctan2(v[1], v[0]))                # the motion's heading (for the record)
-            p[2] = max(p[2], BARRIER_HALF[2])
+            p[2] = max(p[2], BLOCK_Z)
             if reachable(robot, arm, p):
                 out.append(Action("BLOCK", {"point": p.tolist(), "frac": frac, "yaw": yaw}, t_move(robot, arm, p),
                                   arm))
