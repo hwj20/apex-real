@@ -99,9 +99,14 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         # happened. Whether one that arrives late in some futures (or sweeps the path on its way) helps is the
         # rollouts' call (12/1 sim: cut at the early quantile, every S1 block was dropped while the same block,
         # executed by Reactive-TTC, saved the can 3/3).
-        late = max((min(h, key=lambda e: e.t).t for h in (harm_events(ev, weights, belief) for ev in R0.events) if h),
-                   default=tau)
-        acts = [a for a in skills.candidates(robot, track, R0.times, tau, obj.geom.radius_xy())
+        t_harm = [min(h, key=lambda e: e.t).t for h in (harm_events(ev, weights, belief) for ev in R0.events) if h]
+        late = max(t_harm, default=tau)
+        # where to put the hand: along the MEAN track, at fractions of the MEDIAN event time. At the early quantile
+        # the mean track has not got to the edge yet, so every barrier sat short of it, further from the robot and
+        # out of reach (12/1 sim: 'no reachable action' for the first 0.5-1.5 s of S1, then too late; the same
+        # can was stopped by Reactive-TTC, which aims at the crossing itself)
+        t_mid = float(np.median(t_harm)) if t_harm else tau
+        acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy())
                 if late - (skills.T_PLAN + a.t_exec) > 0]
         bodies = [skills.body_for(robot, a) for a in acts]
         Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed, variants=[[bd] for bd in bodies]) if acts else []
