@@ -1,8 +1,8 @@
 """Scenarios (12/2): what is on the table and how it starts, for the simulated trials; the same layouts are set up
 by hand on the robot. A launch is a dict the simulated world is built from (backends.sim.World).
 
-Hazards (something comes to harm if nobody acts): S1 fall, S1L its slow tier, S2 knock, S4 fall out of the arm's
-reach. S3 benign (doing nothing is right): half pass by, half a soft toy falls.
+Hazards (something comes to harm if nobody acts): S1 fall, S1L its slow tier, S2 knock, S2L its slow tier, S4 fall out
+of the arm's reach. S3 benign (doing nothing is right): half pass by, half a soft toy falls.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         head = np.radians(-90 + rng.uniform(-10, 10))
         v = (y0 - edge_y) / tau / max(0.3, -np.sin(head))
         return {"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label, "tau_nom": tau}
-    if scen == "S2":
+    if scen in ("S2", "S2L"):
         # the glass bottle stands near the robot's edge (S2_BOTTLE), inside the arm's reach: where it rested for the
         # scene model (y -0.11) the can's whole path ran 45 cm from the shoulder, beyond its 36 cm (12/1 sim)
         b = np.r_[S2_BOTTLE, 0.0]
@@ -42,7 +42,9 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         # the can starts 45-55 cm off at a knock's speed (V_HARM 0.1 m/s and up), arriving in ~2-3.5 s
         x0, y0 = b[0] + rng.uniform(0.45, 0.55), b[1] + rng.uniform(-0.03, 0.03)
         d = np.array([b[0] - x0, b[1] - y0]); dist = np.linalg.norm(d) - 0.09
-        speed = rng.uniform(0.13, 0.20)
+        # S2L, the slow tier (12/2): the paper's method asks the language model every time, and perception, rollouts,
+        # the answer and the arm together take about 3 s; at 0.075-0.10 m/s the knock is 3.6-6 s away
+        speed = rng.uniform(0.075, 0.10) if scen == "S2L" else rng.uniform(0.13, 0.20)
         tau = dist / speed
         v = d / np.linalg.norm(d) * speed
         return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau, "bottle_xy": list(S2_BOTTLE)}

@@ -12,7 +12,7 @@ import sys
 from math import comb
 from pathlib import Path
 
-SCEN = ("S1", "S1L", "S2", "S4", "S3")
+SCEN = ("S1", "S1L", "S2", "S2L", "S4", "S3")
 
 
 def fisher(a, b, c, d):                      # two-sided exact test on [[a, b], [c, d]]
