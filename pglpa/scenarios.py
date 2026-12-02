@@ -12,6 +12,8 @@ from .backends.sim import S2_BOTTLE
 
 SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5": 7, "S5B": 8}
 ROBOT_FWD = {"S2": 0.12, "S2L": 0.12}   # m toward the table: where the robot stands for the knock scenarios
+HEAD_PAN = {"S2": -0.60, "S2L": -0.60, "S4": -0.35}  # rad, + = left: the head turned to hold both the bottle and the can's start in
+                                        # the image (12/2: looking straight ahead, the can started outside it)
 
 
 def launches(scen: str, n: int, seed: int, model, support) -> list:

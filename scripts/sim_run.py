@@ -31,6 +31,8 @@ def main():
     ap.add_argument("--robot", type=Path, default=Path.home() / "pglpa_trials" / "robot_pose_1201.json")
     ap.add_argument("--out", type=Path, default=Path.home() / "pglpa_trials" / "simG")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--perception", choices=("state", "gaussian"), default="state",
+                    help="state: noisy object positions; gaussian: rendered RGB-D through the robot's own perception")
     a = ap.parse_args()
     model = SceneModel.load(a.model)
     support = SupportSurface("table", np.asarray(scene_config.TABLE.support_W, float), 0.0)
@@ -39,14 +41,14 @@ def main():
     table = {}
     for scen in a.scenarios.split(","):
         Ls = scenarios.launches(scen, a.n, a.seed, model, support)
-        robot, cam = load_robot(a.robot, scenarios.ROBOT_FWD.get(scen, 0.0))
+        robot, cam = load_robot(a.robot, scenarios.ROBOT_FWD.get(scen, 0.0), pan=scenarios.HEAD_PAN.get(scen, 0.0))
         for name in a.methods.split(","):
             m = methods.make(name)
             for i, L in enumerate(Ls):             # every method meets the same launches
                 be = SimBackend(L, model, robot, cam, support, np.random.default_rng(1000 + i + 7919 * a.seed),
-                                images=m.needs_images)
+                                images=m.needs_images, perception=a.perception)
                 r = api.run_trial(be, m.begin(robot), scen, be.seconds)
-                r["launch"] = L
+                r["launch"], r["perception"] = L, a.perception
                 log.write(json.dumps(r) + "\n"); log.flush()
                 table.setdefault((scen, name), []).append(r["success"])
                 print(scen, name, i, "acted" if r["acted"] else "-", (r["acted"] or {}).get("path", ""),

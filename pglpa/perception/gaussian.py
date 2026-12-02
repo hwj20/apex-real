@@ -523,7 +523,12 @@ class GaussianPerception:
 
     def update(self, frame: dict) -> SceneBelief:
         t = frame["t"]
-        self.dc.tags.update(frame)
+        if frame.get("T_WC") is not None:                        # a frame that knows its camera pose (simulation):
+            self.dc.tags.T_WC = np.asarray(frame["T_WC"], float)     # no corner tags to find
+            if self.dc.tags.support is None:
+                self.dc.tags.support = frame["support"]
+        else:
+            self.dc.tags.update(frame)
         depth, dt = frame.get("depth"), frame.get("depth_dt")
         t_d = t - (dt or 0.0)
         if self.T_WC is not None and depth is not None and t_d != self.last_depth_t:

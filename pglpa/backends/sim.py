@@ -31,8 +31,14 @@ TRUE_MASS = {"can": 0.30, "bottle": 0.40}
 READY_Z = 0.12             # m above the table: where the hands hover in the ready pose (--ready)
 
 
-def load_robot(p: Path, fwd: float = 0.0, ready: bool = False) -> skills.RobotPose:
+def load_robot(p: Path, fwd: float = 0.0, ready: bool = False, pan: float = 0.0) -> skills.RobotPose:
+    """The robot where it stood on 12/1 (and its head camera), rolled fwd m toward the table, the head panned by
+    pan rad (+ = to its left) about the vertical through the camera."""
     j = json.loads(p.read_text())
+    if pan:
+        T = np.array(j["T_WC"]); c, s_ = np.cos(pan), np.sin(pan)
+        T[:3, :3] = np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1.0]]) @ T[:3, :3]
+        j["T_WC"] = T.tolist()
     if fwd:                                   # the robot rolled fwd m toward the table (+y in W)
         for T in (j["T_W_body"], j["T_WC"]):
             T[1][3] += fwd
@@ -133,31 +139,60 @@ def all_robot_bodies(robot):
     return out
 
 
-def render_head(world, cam):
-    """The scene drawn from the head camera (VLM-direct's input): MuJoCo's view at the head's pose and lens."""
-    T = np.asarray(cam["T_WC"]); R = T[:3, :3] @ np.diag([1, -1, -1])
-    q = np.empty(4); mujoco.mju_mat2Quat(q, R.ravel())
-    W, H = cam["size"]; K = np.asarray(cam["K"])
+VIEW = (640, 360)          # px: the simulated head image (half the D415 colour image's 1280 x 720)
+DEPTH_NOISE = 0.0015       # m at 0.8 m, growing with the square of the distance (a stereo depth camera)
+
+
+def head_view(world, cam, depth: bool = False, rng=None) -> dict:
+    """The scene from the head camera, as a frame like the robot's: {'bgr', 'depth' (m, with stereo-like noise) or
+    None, 'K', 'T_WC'} - K and T_WC are the renderer's own (a centred pinhole at the head's position and viewing
+    direction, no roll), so pixels and rays agree exactly."""
+    T = np.asarray(cam["T_WC"]); K = np.asarray(cam["K"])
+    W, H = VIEW
     if not hasattr(world, "ren"):
         world.m.vis.global_.offwidth, world.m.vis.global_.offheight = W, H
-        world.ren = mujoco.Renderer(world.m, H, W)
+        world.m.vis.map.znear = 0.05 / world.m.stat.extent     # draw from 5 cm (the default near plane, 1% of the
+        world.ren = mujoco.Renderer(world.m, H, W)             # scene's extent, cut the top off a near bottle, 12/2)
     c = mujoco.MjvCamera(); c.type = mujoco.mjtCamera.mjCAMERA_FREE
-    # a free camera looks along -z of R from pos: set lookat/distance/azimuth/elevation from the pose
     fwd = T[:3, 2]; c.lookat[:] = T[:3, 3] + fwd * 0.8; c.distance = 0.8
     c.azimuth = np.degrees(np.arctan2(fwd[1], fwd[0])); c.elevation = np.degrees(np.arcsin(fwd[2]))
-    world.m.vis.global_.fovy = float(np.degrees(2 * np.arctan(H / 2 / K[1, 1])))
+    fovy = 2 * np.arctan(cam["size"][1] / 2 / K[1, 1])
+    world.m.vis.global_.fovy = float(np.degrees(fovy))
     world.ren.update_scene(world.d, camera=c)
     import cv2
-    return cv2.cvtColor(world.ren.render(), cv2.COLOR_RGB2BGR)
-
-
+    out = {"bgr": cv2.cvtColor(world.ren.render(), cv2.COLOR_RGB2BGR), "depth": None}
+    g = world.ren.scene.camera
+    f, up = np.array(g[0].forward), np.array(g[0].up)
+    x = np.cross(f, up); x /= np.linalg.norm(x)
+    Tw = np.eye(4); Tw[:3, 0], Tw[:3, 1], Tw[:3, 2] = x, -up, f
+    Tw[:3, 3] = (np.array(g[0].pos) + np.array(g[1].pos)) / 2
+    fpx = (H / 2) / np.tan(fovy / 2)
+    out["K"] = np.array([[fpx, 0, W / 2 - 0.5], [0, fpx, H / 2 - 0.5], [0, 0, 1.0]])
+    out["T_WC"] = Tw
+    if depth:
+        world.ren.enable_depth_rendering()
+        world.ren.update_scene(world.d, camera=c)
+        z = world.ren.render().astype(float)
+        world.ren.disable_depth_rendering()
+        if rng is not None:
+            z = z + rng.normal(0, 1, z.shape) * DEPTH_NOISE * (z / 0.8) ** 2
+        z[z > 3.0] = 0.0                                # beyond the camera's range: no reading
+        out["depth"] = z
+    return out
 
 
 class SimBackend:
-    """api.Backend on the simulated table. One trial: SimBackend(L, model, robot, cam, support, rng)."""
+    """api.Backend on the simulated table. One trial: SimBackend(L, model, robot, cam, support, rng).
+
+    perception: 'state' - the objects' true positions with the tracker's jitter, through the tracker's filter (what
+    the 12/1 study used); 'gaussian' - the head's RGB-D image is rendered, and the robot's own perception
+    (perception.gaussian: registration of the scene model's Gaussians to the depth points) turns it into the belief.
+    In both the belief is a frame age old. With 'gaussian' the objects wear the scene model's colours, perception sees
+    the resting scene for a moment before the launch (as live: the object is pushed from rest), and it is given only
+    the frames the method's loop is free to take (while a method computes, frames go unseen, as live)."""
 
     def __init__(self, L: dict, model, robot: skills.RobotPose, cam: dict, support, rng, images: bool = False,
-                 pad: float = 1.5):
+                 pad: float = 1.5, perception: str = "state"):
         self.world = World(model, support, L, all_robot_bodies(robot))
         self.robot, self.cam, self.support, self.rng, self.images = robot, cam, support, rng, images
         self.seconds = L.get("seconds") or (L.get("tau_nom") or 3.0) + pad
@@ -168,6 +203,50 @@ class SimBackend:
         self.filt = {k: CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE) for k in self.world.ids}
         self.meas, self.views = [], []                 # (t, id, p, R) noisy sightings; (t, bgr) head frames
         self.t, self.busy_until = 0.0, 0.0
+        self.per, self.buf = None, []
+        if perception == "gaussian":
+            import copy
+            import dataclasses
+            from ..perception import gaussian as G
+            from .. import scene_config
+            mine = copy.copy(model)                    # the scene model with this trial's names for its objects
+            # the scene model of the simulated scene: each object's Gaussians lie on the shape the simulated object
+            # has (its fitted primitive) in the scanned object's mean colour, as a scan of this scene would give
+            # (the real scan's points on the primitive leave gaps the size of the fit's error: 12/2 the bottle's
+            # visible side was 46% covered and never acquired). Names, shapes, mass and friction ranges as scanned.
+            mine.objects = {}
+            for k in self.world.ids:
+                o = like[k]
+                rgb = np.clip(o.rgb.mean(0), 0, 1)
+                mu = G._unit_surface(o.geom.kind, 1500) * G._scale(o.geom.kind, o.geom.size)
+                mine.objects[k] = dataclasses.replace(o, id=k, label=labels[k], mu=mu, rgb=np.tile(rgb, (len(mu), 1)),
+                                                      scale=np.full(len(mu), G.VOX), alpha=np.ones(len(mu)))
+                gid = mujoco.mj_name2id(self.world.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{k}")
+                self.world.m.geom_rgba[gid] = [*rgb, 1.0]
+            self.per = G.GaussianPerception(mine, scene_config.TABLE)
+            for k in self.world.ids:                   # where each object was last seen: where it lies now (the
+                p, R = self.world.pose(k)              # robot looked at the resting scene before the launch)
+                T = np.eye(4); T[:3, :3], T[:3, 3] = R, p
+                self.per.last[k] = T
+            for i in range(5, 0, -1):                  # the resting scene, seen for half a second before the launch
+                self.per.update(self._frame(-i * DT_PERCEPT))
+
+    def _in_view(self, p) -> bool:
+        """The point's projection lies inside the head image (12/2: the knock scenario's can started outside it)."""
+        if not hasattr(self, "_KT"):
+            v = head_view(self.world, self.cam)
+            self._KT = (v["K"], np.linalg.inv(v["T_WC"]))
+        K, T_CW = self._KT
+        q = T_CW[:3, :3] @ np.asarray(p) + T_CW[:3, 3]
+        if q[2] <= 0.05:
+            return False
+        u, v = K[0, 0] * q[0] / q[2] + K[0, 2], K[1, 1] * q[1] / q[2] + K[1, 2]
+        return 0 <= u < VIEW[0] and 0 <= v < VIEW[1]
+
+    def _frame(self, t: float) -> dict:
+        f = head_view(self.world, self.cam, depth=True, rng=self.rng)
+        f.update(t=t, support=self.support)
+        return f
 
     def now(self) -> float:
         return max(self.t, self.busy_until)
@@ -175,12 +254,14 @@ class SimBackend:
     def observe(self):
         self.t += DT_PERCEPT
         self.world.step_to(self.t)
+        if self.per is not None:
+            return self._observe_gaussian()
         for k in self.world.ids:
             p, R = self.world.pose(k)
-            if p[2] > -0.05:                           # on the table (a fallen object leaves the view)
+            if p[2] > -0.05 and self._in_view(p):      # on the table (a fallen object leaves the view) and in the image
                 self.meas.append((self.t, k, p + self.rng.normal(0, POS_NOISE, 3) * [1, 1, 0.3], R))
         if self.images:
-            self.views.append((self.t, render_head(self.world, self.cam)))
+            self.views.append((self.t, head_view(self.world, self.cam)))
         if self.t < self.busy_until:                   # the method was still computing when this frame came
             return None
         t_obs = self.t - FRAME_AGE                     # what the robot knows now: sightings up to FRAME_AGE ago
@@ -199,9 +280,23 @@ class SimBackend:
                                      o.friction_range, protected=(k == "g0")))
         b = SceneBelief(stamp=t_obs, objects=objs, supports=[self.support])
         V = self.views
-        return api.Obs(b, np.asarray(self.cam["T_WC"]), np.asarray(self.cam["K"]),
-                       image=lambda: V[-1][1] if V else render_head(self.world, self.cam),
-                       earlier=lambda: (V[-4][1], V[-1][0] - V[-4][0]) if len(V) > 3 else None)
+        now_view = V[-1][1] if V else head_view(self.world, self.cam)
+        return api.Obs(b, now_view["T_WC"], now_view["K"], image=lambda: now_view["bgr"],
+                       earlier=lambda: (V[-4][1]["bgr"], V[-1][0] - V[-4][0]) if len(V) > 3 else None)
+
+    def _observe_gaussian(self):
+        self.buf = (self.buf + [self._frame(self.t)])[-8:]
+        if self.t < self.busy_until:
+            return None
+        old = [f for f in self.buf if f["t"] <= self.t - FRAME_AGE + 1e-9]
+        if not old:
+            return None
+        f, B = old[-1], list(self.buf)                 # the newest frame that is a frame age old
+        b = self.per.update(f)
+        for o in b.objects:
+            o.protected = o.id == "g0"
+        return api.Obs(b, f["T_WC"], f["K"], image=lambda: B[-1]["bgr"],
+                       earlier=lambda: (B[-4]["bgr"], B[-1]["t"] - B[-4]["t"]) if len(B) > 3 else None)
 
     def spent(self, seconds: float) -> None:
         self.busy_until = self.t + seconds
