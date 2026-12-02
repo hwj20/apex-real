@@ -39,6 +39,7 @@ class PGLPA:
         """E3 ablations (plan §6): graph_trigger=False rolls out every tick (every tracked object dynamic);
         n_samples=1 is the single-sample rollout; reflex=False always waits for the language model."""
         self.robot, self.method, self.n, self.reflex, self.trigger = robot, method, n_samples, reflex, graph_trigger
+        self.stage1_s = skills.STAGE1_S               # s: Stage I with candidates, a running mean of its own runs
         self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
         self.calls = {"sim": 0, "llm": 0}
 
@@ -52,8 +53,11 @@ class PGLPA:
             return StepResult(Decision(False, "graph: nothing risky", None, path="dismiss_graph"), None, sub,
                               timing=T.records)
         with T("stage1"):
-            scr = stage1.screen(belief, sub, self.weights, self.robot, n=self.n)
+            scr = stage1.screen(belief, sub, self.weights, self.robot, n=self.n,
+                                lag=skills.FRAME_AGE + self.stage1_s)
         self.calls["sim"] += 1 + len(scr.candidates)
+        if scr.candidates:                            # the planner's own time, as it runs here (it is part of the lag)
+            self.stage1_s = 0.5 * self.stage1_s + 0.5 * scr.seconds
         if scr.p_null < stage1.ETA:
             return StepResult(Decision(False, f"do nothing: harm in {scr.p_null:.0%} of futures", None,
                                        path="dismiss_stage1"), None, sub, scr, timing=T.records)
@@ -62,7 +66,7 @@ class PGLPA:
                               timing=T.records)
         # an action that does not lower the harm the rollouts see is no action (12/1 sim: reflexes fired with
         # margins of -0.4 to -3 s, every rollout still harmed, and the arm swung for nothing)
-        viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates) if o.p_harm < scr.p_null - 1e-9]
+        viable = [(i, a, o) for i, (a, o) in enumerate(scr.candidates) if o.p_harm < scr.p_null_w - 1e-9]
         if not viable:
             return StepResult(Decision(False, f"no action lowers the harm ({scr.p_null:.0%})", None,
                                        path="dismiss_stage1"), None, sub, scr, timing=T.records)
@@ -85,7 +89,7 @@ class PGLPA:
         if action is not None and self.method == "pglpa_full":
             with T("stage2"):
                 action, rec2 = stage2.synthesize(action, d.constraints, belief, sub, self.weights, self.robot, scr.tau,
-                                                 n=self.n, t_start=T.records[0]["t0"])
+                                                 n=self.n, t_start=T.records[0]["t0"], late=scr.window - 0.5)
             self.calls["sim"] += len(rec2["iterations"]) * stage2.POP
         return StepResult(d, action, sub, scr, rec, T.records, rec2)
 

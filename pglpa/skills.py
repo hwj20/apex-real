@@ -29,6 +29,12 @@ REACH = 0.36                           # m: shoulder to finger tips, horizontall
 ARM_SPEED = 0.227                      # m/s, M1 12/1 (m1_block): rest -> a block point 0.26 m away settled in 1.25 s
 ARM_START = 0.107                      # s, M1 12/1: command to first motion (bus + server)
 T_PLAN = 0.15                          # s: perception-to-command overhead before the arm starts (measured in M1)
+# A rollout's clock starts at the belief's stamp (the frame's exposure), but the command leaves only after the frame's
+# age at the planner and the decision itself: the arm starts T_LAG + T_PLAN after the stamp, not T_PLAN (12/1 sim:
+# barriers planned 0.55 s too early landed behind the can). Measured in M1: frame age 0.25 s, Stage I <= 0.45 s.
+FRAME_AGE = 0.25
+STAGE1_S = 0.45
+T_LAG = FRAME_AGE + STAGE1_S
 PUSH_SPEED = 0.3                       # m/s along the push direction
 PUSH_TIME = 0.35                       # s of pushing
 
@@ -56,8 +62,9 @@ def t_move(robot: RobotPose, arm: str, p) -> float:
     return ARM_START + float(np.linalg.norm(np.asarray(p) - robot.rest_W[arm])) / ARM_SPEED
 
 
-# S4 (12/1): a point out of the arm's reach is reached by first sliding the base sideways along its own y axis (the
-# table edge it faces), then blocking as usual. The base is slow: 0.12 m took 1.7 s, 0.30 m 3.5 s (11/29-12/1 logs).
+# S4 (12/1): a point out of the arm's reach is reached by sliding the base sideways along its own y axis (the table
+# edge it faces) while the arm goes to its pose (the same joint goal wherever the base is): the slower of the two
+# sets the time. (One after the other took 3.4 s for a 0.15 m step and lost S4 cans that fall in 4-6 s.) The base is slow: 0.12 m took 1.7 s, 0.30 m 3.5 s (11/29-12/1 logs).
 BASE_SHIFTS = (0.15, -0.15, 0.30, -0.30)               # m, + = the robot's left
 BASE_SPEED, BASE_START = 0.10, 0.5                     # m/s, s (ramp and command overhead)
 
@@ -77,7 +84,7 @@ def t_base(dy: float) -> float:
 
 def exec_time(robot: RobotPose, arm: str, p, base_dy: float = 0.0) -> float:
     """Command to the hand in place: the base move first (if any), then the arm from its (moved) rest point."""
-    return t_base(base_dy) + t_move(shifted(robot, base_dy), arm, p)
+    return max(t_base(base_dy), t_move(shifted(robot, base_dy), arm, p))
 
 
 def _linear(a, b, t0, t1):
@@ -98,24 +105,24 @@ def barrier_pose(robot: RobotPose, arm: str, p) -> tuple[np.ndarray, float, np.n
     return p + u * (BARRIER_TIP - BARRIER_HALF[0]), float(np.arctan2(u[1], u[0])), u
 
 
-def block_body(robot: RobotPose, action: Action) -> RobotBody:
-    """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there (after the base's sideways
-    move, if the action has one: the arm waits at its moved rest point until the base is there)."""
+def block_body(robot: RobotPose, action: Action, lag: float = 0.0) -> RobotBody:
+    """BLOCK: the arm goes from its rest point straight to the barrier pose and stays there (during the base's
+    sideways move, if the action has one)."""
     dy = action.params.get("base_dy", 0.0)
     rob = shifted(robot, dy)
     c, yaw, _ = barrier_pose(rob, action.arm, action.params["point"])
-    t0, t1 = T_PLAN + t_base(dy), T_PLAN + action.t_exec
+    t0, t1 = lag + T_PLAN, lag + T_PLAN + action.t_exec
     return RobotBody(f"barrier_{action.arm}{'_base' if dy else ''}", BARRIER_HALF,
-                     _linear(rob.rest_W[action.arm], c, t0, t1), yaw=yaw)
+                     _linear(robot.rest_W[action.arm], c, t0, t1), yaw=yaw)
 
 
-def push_body(robot: RobotPose, action: Action) -> RobotBody:
+def push_body(robot: RobotPose, action: Action, lag: float = 0.0) -> RobotBody:
     """PUSH: the hand reaches a point behind the contact point (against the push direction), then pushes."""
     c = np.asarray(action.params["contact"], float)
     u = np.asarray(action.params["direction"], float); u = u / np.linalg.norm(u)
     behind = c - u * (PADDLE_HALF[0] + action.params.get("radius", 0.03) + 0.02)
-    t_reach = T_PLAN + action.t_exec
-    approach = _linear(robot.rest_W[action.arm], behind, T_PLAN, t_reach)
+    t_reach = lag + T_PLAN + action.t_exec
+    approach = _linear(robot.rest_W[action.arm], behind, lag + T_PLAN, t_reach)
     push = _linear(behind, behind + u * PUSH_SPEED * PUSH_TIME, t_reach, t_reach + PUSH_TIME)
 
     def path(t):
@@ -157,8 +164,9 @@ def feasible(robot: RobotPose, action: Action) -> bool:
                for g in goals(action, robot))
 
 
-def body_for(robot: RobotPose, action: Action) -> RobotBody:
-    return {"BLOCK": block_body, "PUSH": push_body}[action.skill](robot, action)
+def body_for(robot: RobotPose, action: Action, lag: float = 0.0) -> RobotBody:
+    """lag: s from the clock's zero to the command (T_LAG in a rollout from a belief; 0 once commanded)."""
+    return {"BLOCK": block_body, "PUSH": push_body}[action.skill](robot, action, lag)
 
 
 def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, tau: float, radius: float,

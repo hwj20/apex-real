@@ -83,18 +83,18 @@ def violations(preds: list[Predicate], R: rollout.Rollouts, body: str, belief: S
 # ---------------------------------------------------------------- CEM
 def synthesize(seed: Action, preds: list[Predicate], belief: SceneBelief, sub, weights, robot: skills.RobotPose,
                tau: float, n: int = stage1.N_SAMPLES, seed_rng: int = 0, t_start: float | None = None,
-               max_s: float = MAX_S) -> tuple[Action, dict]:
+               max_s: float = MAX_S, late: float | None = None) -> tuple[Action, dict]:
     """-> (the action to execute, a record for stage2.json). t_start: when this decision's clock started (the
     perception stamp's processing start), so the deadline counts the time already spent."""
     t0 = now() if t_start is None else t_start
     rng = np.random.default_rng(seed_rng)
     dyn = [b for b in sub.bodies if any(o.id == b for o in belief.objects)]
-    H = min(6.0, tau + 0.5)                     # whether the harm is prevented is settled by then
+    H = min(6.0, (late or tau) + 0.5)           # settled by the latest do-nothing harm (stage1.Screen.late)
     mu, sd = theta_of(seed), std_of(seed)
     best, best_key, iters, last_dt = None, None, [], 0.0
     while True:
         spent = now() - t0
-        if iters and (spent + last_dt > max_s or tau - (skills.T_PLAN + spent + last_dt + (best or seed).t_exec) < EPS):
+        if iters and (spent + last_dt > max_s or tau - (skills.FRAME_AGE + skills.T_PLAN + spent + last_dt + (best or seed).t_exec) < EPS):
             break
         ti = now()
         TH = mu + rng.normal(size=(POP, len(mu))) * sd
@@ -102,13 +102,14 @@ def synthesize(seed: Action, preds: list[Predicate], belief: SceneBelief, sub, w
             TH[0] = mu                                  # the Stage I candidate itself is in the first population
         acts = [action_of(seed, th, robot) for th in TH]
         ok = [skills.feasible(robot, a) for a in acts]
-        bodies = [skills.body_for(robot, a) for a in acts]
+        lag = skills.FRAME_AGE + (now() - t0) + last_dt        # this iteration's answer leaves after it
+        bodies = [skills.body_for(robot, a, lag) for a in acts]
         Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed_rng, variants=[[b] for b in bodies])
         scored = []
         for a, b, R, reach in zip(acts, bodies, Rs, ok):
             p, _, _ = stage1._p_and_tau(R, weights, belief)
             v = violations(preds, R, b.name, belief)
-            margin = tau - (skills.T_PLAN + (now() - t0) + a.t_exec)
+            margin = tau - (skills.FRAME_AGE + skills.T_PLAN + (now() - t0) + a.t_exec)
             feasible = reach and p <= DELTA and v == 0 and margin > EPS
             # feasible first, by cost; then the infeasible by how far they miss (unreachable worst)
             key = (0, a.t_exec) if feasible else (1, (not reach) * 10 + max(0.0, p - DELTA) + v / n + max(0.0, EPS - margin))

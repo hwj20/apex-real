@@ -30,14 +30,24 @@ from pglpa.types import ObjectBelief, SceneBelief, SupportSurface, to_jsonable  
 
 DT_PERCEPT = 0.1          # s between depth frames (the head's measured ~10 Hz)
 FRAME_AGE = 0.25          # s from exposure to the belief (M1, 11/29)
-S2_BOTTLE = (0.25, -0.25)  # W: where S2 stands the bottle (in reach of the right arm; the real setup does the same)
+S2_BOTTLE = (0.22, -0.16)  # W: where S2 stands the bottle, 14 cm in from the edge (12/1: at 5 cm the can's path ran
+                           # along the edge and every method guarded the fall instead of the knock)
+ROBOT_FWD = {"S2": 0.12}   # m toward the table: S2's robot stands at the edge as on 11/30 (no fall to leave room for),
+                           # so the right arm reaches the bottle's side of the table (from 12 cm back only y < -0.24)
 POS_NOISE = 0.006         # m, the Gaussian tracker's position jitter (12/1 push 4)
 TRUE_MASS = {"can": 0.30, "bottle": 0.40}
 METHODS = ("pglpa_full", "pglpa_stage1", "llm_graph", "reactive_ttc", "vlm_direct")
+ABLATIONS = {"no_trigger": {"graph_trigger": False}, "n1": {"n_samples": 1}, "no_reflex": {"reflex": False}}   # Table IV
 
 
-def load_robot(p: Path) -> skills.RobotPose:
+def load_robot(p: Path, fwd: float = 0.0) -> skills.RobotPose:
     j = json.loads(p.read_text())
+    if fwd:                                   # the robot rolled fwd m toward the table (+y in W)
+        for T in (j["T_W_body"], j["T_WC"]):
+            T[1][3] += fwd
+        for d in (j["shoulders_W"], j["rest_W"]):
+            for k in d:
+                d[k][1] += fwd
     return skills.RobotPose(np.array(j["T_W_body"]), {k: np.array(v) for k, v in j["shoulders_W"].items()},
                             {k: np.array(v) for k, v in j["rest_W"].items()}), j
 
@@ -64,10 +74,13 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         # the glass bottle stands near the robot's edge (S2_BOTTLE), inside the arm's reach: where it rested for the
         # scene model (y -0.11) the can's whole path ran 45 cm from the shoulder, beyond its 36 cm (12/1 sim)
         b = np.r_[S2_BOTTLE, 0.0]
-        x0, y0 = b[0] + rng.uniform(0.35, 0.50), b[1] + rng.uniform(-0.03, 0.03)
-        tau = rng.uniform(1.5, 2.5)          # a knock is harm above V_HARM 0.1 m/s: 0.13-0.27 m/s
+        # 12/1: from 35-50 cm in 1.5-2.5 s every method was too late (sees the motion ~0.5-1 s, the arm needs ~1.2 s):
+        # the can starts 45-55 cm off at a knock's speed (V_HARM 0.1 m/s and up), arriving in ~2-3.5 s
+        x0, y0 = b[0] + rng.uniform(0.45, 0.55), b[1] + rng.uniform(-0.03, 0.03)
         d = np.array([b[0] - x0, b[1] - y0]); dist = np.linalg.norm(d) - 0.09
-        v = d / np.linalg.norm(d) * dist / tau
+        speed = rng.uniform(0.13, 0.20)
+        tau = dist / speed
+        v = d / np.linalg.norm(d) * speed
         return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau, "bottle_xy": list(S2_BOTTLE)}
     # S3, benign: half kinematic (it rolls along the edge and passes nothing), half semantic (a soft toy goes off)
     if rng.uniform() < 0.5:
@@ -114,6 +127,9 @@ class World:
 
     def pose(self, k):
         return self.d.body(k).xpos.copy(), self.d.body(k).xmat.reshape(3, 3).copy()
+
+    def vel(self, k):
+        return self.d.body(k).cvel[3:].copy()          # linear (rotation-centred; enough for a log)
 
     def act(self, action, robot):
         self.active, self.t_act = skills.body_for(robot, action), self.d.time
@@ -163,7 +179,9 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
     can, bottle = model.objects["g1"], model.objects["g0"]
     support = SupportSurface("table", np.asarray(scene_config.TABLE.support_W, float), 0.0)
     world = World(can, bottle, support, L, all_robot_bodies(robot))
-    pipe = pipeline.PGLPA(robot, method=method if method.startswith("pglpa") or method == "llm_graph" else "pglpa_stage1")
+    pipe = pipeline.PGLPA(robot, method="pglpa_full" if method in ABLATIONS else method
+                          if method.startswith("pglpa") or method == "llm_graph" else "pglpa_stage1",
+                          **ABLATIONS.get(method, {}))
     filt = {"g1": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE), "g0": CVFilter(q_acc=Q_ACC, r_pos=POS_NOISE)}
     meas = []                                      # (t, id, p, R) noisy sightings
     T_end = (L["tau_nom"] or 3.0) + horizon_pad
@@ -212,7 +230,14 @@ def run_trial(scen, method, L, model, robot, cam, rng, horizon_pad=1.5):
             world.step_to(t + compute)             # the world moves on while it computes
             world.act(res.action, robot)
             acted = {"t": t + compute, "path": res.decision.path, "skill": res.action.skill, "arm": res.action.arm,
-                     "base_dy": res.action.params.get("base_dy", 0.0), "reason": res.decision.reason}
+                     "base_dy": res.action.params.get("base_dy", 0.0), "reason": res.decision.reason,
+                     "params": res.action.params, "t_exec": res.action.t_exec,
+                     "belief": {o.id: {"p": o.p.tolist(), "v": o.twist_W[:3].tolist()} for o in b.objects},
+                     "truth_v": world.vel("g1").tolist()}
+            scr = getattr(res, "screen", None)
+            if scr is not None:
+                acted.update(p_null=scr.p_null, tau=scr.tau,
+                             p_harm=[o.p_harm for a, o in scr.candidates if a is res.action] or None)
     world.step_to(T_end + 0.5)
     p, _ = world.pose("g1")
     fell = p[2] < -0.05
@@ -239,10 +264,11 @@ def main():
     log = open(a.out / "trials.jsonl", "a")
     table = {}
     for scen in a.scenarios.split(","):
-        rng = np.random.default_rng(a.seed + hash(scen) % 1000)
+        rng = np.random.default_rng(a.seed + int(scen[1:]) * 1000)   # str hash() differs per process
         launches = [launch(scen, rng, model.objects["g1"], model.objects["g0"],
                            SupportSurface("table", np.asarray(scene_config.TABLE.support_W, float), 0.0))
                     for _ in range(a.n)]
+        robot, cam = load_robot(a.robot, ROBOT_FWD.get(scen, 0.0))
         for method in a.methods.split(","):
             for i, L in enumerate(launches):       # every method meets the same launches
                 r = run_trial(scen, method, L, model, robot, cam, np.random.default_rng(1000 + i))

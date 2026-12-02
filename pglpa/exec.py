@@ -76,14 +76,14 @@ class Executor:
         q0 = {k: v for k, v in st0["groups"][f"{side}_arm"].items() if k != "gripper"}
         G = skills.goals(action, robot)
         dy = action.params.get("base_dy", 0.0)
-        if dy:                                            # S4: the base slides sideways first (blocking call)
-            self.log({"t": now(), "cmd": "base", "dy": dy})
-            self.r.base_move(dy=dy)
         t0, k, aborted = now(), 0, None
         sent = self._send(side, G[0]); k = 1
         if "error" in sent:
             self.result = {"ok": False, "why": "unreachable: " + sent["error"]}
             return
+        if dy:                                            # S4: the base slides sideways while the arm goes (the
+            self.log({"t": now(), "cmd": "base", "dy": dy})    # goal is in the body frame; base_move blocks)
+            self.r.base_move(dy=dy)
         while now() - t0 < timeout:
             if k < len(G) and now() - t0 >= G[k]["at"]:
                 self._send(side, G[k]); k += 1

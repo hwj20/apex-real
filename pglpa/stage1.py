@@ -35,6 +35,8 @@ class Screen:
     candidates: list[tuple[Action, OutcomeDescriptor]]
     null_rollouts: rollout.Rollouts
     seconds: float = 0.0
+    window: float = np.inf                       # s from the stamp: the candidates' rollouts ran this long
+    p_null_w: float = np.nan                     # do-nothing harm within that window (what a candidate must beat)
 
 
 def harm_events(events, weights: graph.Weights, belief: SceneBelief) -> list:
@@ -63,7 +65,21 @@ def _p_and_tau(R: rollout.Rollouts, weights, belief):
     return p, tau, hazard
 
 
-def describe(a, body, R, belief, weights, hazard, tau) -> OutcomeDescriptor:
+def mover_of(R: rollout.Rollouts, weights, belief, hazard: str) -> str:
+    """Whose path the robot acts on: in a knock, the body of the pair that moves; in a fall, the falling body itself.
+    (12/1 sim S2: the pair's first name was the standing bottle, so every barrier was put where the bottle stands.)"""
+    objs = {o.id: o for o in belief.objects}
+    who = []
+    for ev in R.events:
+        h = harm_events(ev, weights, belief)
+        if h:
+            e = min(h, key=lambda e: e.t)
+            pair = [x for x in (e.a, e.b) if x in objs] if e.kind == "contact" else [e.a]
+            who.append(max(pair, key=lambda x: float(np.linalg.norm(objs[x].v))))
+    return max(set(who), key=who.count) if who else hazard
+
+
+def describe(a, body, R, belief, weights, hazard, tau, lag) -> OutcomeDescriptor:
     """Eq. 4 for one candidate from its rollouts."""
     p, _, _ = _p_and_tau(R, weights, belief)
     side, clear = [], np.inf
@@ -78,25 +94,26 @@ def describe(a, body, R, belief, weights, hazard, tau) -> OutcomeDescriptor:
     for o in belief.objects:
         if o.id not in R.tracks and o.id != hazard:
             clear = min(clear, float(np.min(np.linalg.norm(Q - o.p, axis=1))) - o.geom.radius_xy())
-    return OutcomeDescriptor(p_harm=p, time_margin=tau - (skills.T_PLAN + a.t_exec), min_clearance=clear,
+    return OutcomeDescriptor(p_harm=p, time_margin=tau - (lag + skills.T_PLAN + a.t_exec), min_clearance=clear,
                              peak_torque_ratio=0.0, side_effects=sorted(set(side)))
 
 
 def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, robot: skills.RobotPose | None,
-           n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0) -> Screen:
+           n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0, lag: float = skills.T_LAG) -> Screen:
+    """lag: s from the belief's stamp to the command (the frame's age + this decision's own time; skills.T_LAG)."""
     import time
     t0 = time.time()
     dyn = [b for b in sub.bodies if any(o.id == b for o in belief.objects)]
     R0 = rollout.run(belief, dyn, n=n, horizon=horizon, seed=seed)
     p_null, tau, hazard = _p_and_tau(R0, weights, belief)
-    cands = []
+    cands, H, p_w = [], horizon, p_null
     if p_null >= ETA and robot is not None and hazard is not None:
         # the hazard body's mean do-nothing track, cut where it leaves the table
-        track = R0.tracks[hazard].mean(axis=0)
-        H = min(horizon, tau + 0.5)
-        obj = belief.by_id(hazard)
-        # only the hopeless are dropped here: an action still on its way when the LATEST harmful future has
-        # happened. Whether one that arrives late in some futures (or sweeps the path on its way) helps is the
+        mover = mover_of(R0, weights, belief, hazard)
+        track = R0.tracks[mover].mean(axis=0)
+        obj = belief.by_id(mover)
+        # only the hopeless are dropped here: an action still on its way when, in the LATEST harmful future, the
+        # body is already past the action's own point (frac of the way to the event). Whether one that arrives late in some futures (or sweeps the path on its way) helps is the
         # rollouts' call (12/1 sim: cut at the early quantile, every S1 block was dropped while the same block,
         # executed by Reactive-TTC, saved the can 3/3).
         t_harm = [min(h, key=lambda e: e.t).t for h in (harm_events(ev, weights, belief) for ev in R0.events) if h]
@@ -107,9 +124,15 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         # can was stopped by Reactive-TTC, which aims at the crossing itself)
         t_mid = float(np.median(t_harm)) if t_harm else tau
         acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy())
-                if late - (skills.T_PLAN + a.t_exec) > 0]
-        bodies = [skills.body_for(robot, a) for a in acts]
+                if a.params.get("frac", 1.0) * late - (lag + skills.T_PLAN + a.t_exec) > 0]
+        bodies = [skills.body_for(robot, a, lag) for a in acts]
+        # the candidates' window: long enough for the slowest hand to be in place and for the median harm, and doing
+        # nothing is counted over the same window. (12/1 sim S2: with the speed barely known the early quantile tau
+        # was ~1 s while the arm needs ~2.2 s from the stamp; in a tau + 0.5 s window no hand had arrived and any
+        # action 'lowered' the harm. Up to the latest harm instead, Stage I took 1.1 s.)
+        H = min(horizon, max([t_mid] + [lag + skills.T_PLAN + a.t_exec for a in acts]) + 0.5)
+        p_w = sum(t <= H for t in t_harm) / max(1, len(R0.events))
         Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed, variants=[[bd] for bd in bodies]) if acts else []
         for a, body, R in zip(acts, bodies, Rs):
-            cands.append((a, describe(a, body, R, belief, weights, hazard, tau)))
-    return Screen(p_null, tau, hazard, cands, R0, time.time() - t0)
+            cands.append((a, describe(a, body, R, belief, weights, mover, tau, lag)))
+    return Screen(p_null, tau, hazard, cands, R0, time.time() - t0, window=H, p_null_w=p_w)
