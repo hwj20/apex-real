@@ -25,6 +25,7 @@ DT = 0.002                 # s, physics step. Euler + pyramidal cones at 2 ms: t
                            # rolling ball meeting the arm stops instead of being shot off (implicitfast blew up, 11/27)
 TABLE_H = 0.75             # m, table top above the floor
 CONTACT_EPS = 0.006        # m: surfaces this close count as touching
+GAP_CUTOFF = 0.05          # m: the gap sensors report nothing wider
 N_THREADS = max(1, (os.cpu_count() or 2) - 2)
 
 
@@ -107,8 +108,25 @@ def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
                      f'friction="0.4 0 0" rgba="0.2 0.4 0.9 1"/></body>')   # the arm's contacts: plain sliding friction (a
         # ball's rolling-friction contact against the arm turned its spin into a 2 m/s rebound, 11/27); priority 2:
         # the arm's own contact parameters win over the object's
-    parts.append("</worldbody></mujoco>")
+    parts.append("</worldbody><sensor>")
+    for a, b in gap_pairs(belief, dynamic, robot):
+        parts.append(f'<distance name="d_{a}_{b}" geom1="g_{a}" geom2="g_{b}" cutoff="{GAP_CUTOFF}"/>')
+    parts.append("</sensor></mujoco>")
     return "".join(parts)
+
+
+def gap_pairs(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = ()) -> list[tuple[str, str]]:
+    """The pairs whose surface gap the physics reports every step: each moving object against every other object
+    and every robot body. The gap is between the true shapes as they lie (12/2: read off the centres with one
+    radius per body, a lying can was a disc of its own radius, 3 cm, though it is 12 cm long across its path, and
+    every can passing 4.5-7.3 cm beside the bottle read as a miss while it clipped the bottle)."""
+    out = []
+    for o in belief.objects:
+        if o.id not in dynamic:
+            continue
+        out += [(o.id, o2.id) for o2 in belief.objects if o2.id != o.id and not (o2.id in dynamic and o2.id < o.id)]
+        out += [(o.id, r.name) for r in robot]
+    return out
 
 
 def _quat(R: np.ndarray) -> np.ndarray:
@@ -224,7 +242,8 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
         robot_tracks = [{} for _ in variants]
     V = len(variants)
     datas = [mujoco.MjData(base) for _ in range(min(N_THREADS, n * V))]
-    state, _ = mjrollout.rollout(models * V, datas, np.array(states * V), ctrl, control_spec=cspec, nstep=nstep)
+    state, gaps = mjrollout.rollout(models * V, datas, np.array(states * V), ctrl, control_spec=cspec, nstep=nstep)
+    pairs = gap_pairs(belief, dynamic, list(allbodies.values()))
     out = []
     for k, v in enumerate(variants):
         S = state[k * n:(k + 1) * n]
@@ -233,12 +252,15 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             jadr = base.jnt_qposadr[base.body_jntadr[bid[b]]]
             tracks[b] = S[:, :, 1 + jadr:1 + jadr + 3]    # state = [time, qpos, ...]
             quats[b] = S[:, :, 1 + jadr + 3:1 + jadr + 7]
-        events = [_events(belief, bodies, tracks, v, robot_tracks[k], i, times) for i in range(n)]
+        G = gaps[k * n:(k + 1) * n]
+        events = [_events(belief, bodies, tracks, {pr: G[i, :, j] for j, pr in enumerate(pairs)}, i, times)
+                  for i in range(n)]
         out.append(Rollouts(times=times, events=events, tracks=tracks, quats=quats))
     return out[0] if single else out
 
 
-def _events(belief, bodies, tracks, robot, robot_tracks, i, times) -> list[Event]:
+def _events(belief, bodies, tracks, gaps, i, times) -> list[Event]:
+    """gaps[(a, b)] = (T,) surface gap of the pair in this rollout, from the physics."""
     s = belief.supports[0]
     ev = []
     for k, o in bodies.items():
@@ -249,38 +271,12 @@ def _events(belief, bodies, tracks, robot, robot_tracks, i, times) -> list[Event
         if dropped.any():
             j = int(np.argmax(off)) if off.any() else int(np.argmax(dropped))
             ev.append(Event("fall", k, s.name, float(times[j]), tuple(P[j])))
-    # contacts: dynamic bodies against every other object and the robot's paddles
-    others = {o.id: o for o in belief.objects}
-    for k, o in bodies.items():
-        P = tracks[k][i]
-        V = np.gradient(P, times, axis=0)
-        for k2, o2 in others.items():
-            if k2 == k or (k2 in bodies and k2 < k):
-                continue
-            Q = tracks[k2][i] if k2 in bodies else np.repeat(o2.p[None], len(P), 0)
-            # side by side in the table plane, overlapping in height: the 3-D centre distance counted a lying can
-            # (centre 3 cm up) meeting a standing bottle (centre 9 cm up) as 6 cm apart, so no knock was ever
-            # seen (12/1 sim, S2: harm in 0 % of futures while every rollout drove the can into the bottle)
-            gap = np.linalg.norm((P - Q)[:, :2], axis=1) - o.geom.radius_xy() - o2.geom.radius_xy()
-            hit = (gap < CONTACT_EPS) & (np.abs(P[:, 2] - Q[:, 2]) < o.geom.bottom() + o2.geom.bottom())
-            if hit.any():
-                j = int(np.argmax(hit))
-                V2 = np.gradient(Q, times, axis=0) if k2 in bodies else np.zeros_like(V)
-                ev.append(Event("contact", k, k2, float(times[j]), tuple(P[j]), float(np.linalg.norm(V[j] - V2[j]))))
-        for r in robot:
-            Q = robot_tracks[r.name]
-            d = _box_gap(P, Q, r.half, r.yaw) - o.geom.radius_xy()
-            hit = d < CONTACT_EPS
-            if hit.any():
-                j = int(np.argmax(hit))
-                ev.append(Event("contact", k, r.name, float(times[j]), tuple(P[j]), float(np.linalg.norm(V[j]))))
+    V = {k: np.gradient(tracks[k][i], times, axis=0) for k in bodies}
+    for (k, k2), gap in gaps.items():
+        hit = gap < CONTACT_EPS
+        if hit.any():
+            j = int(np.argmax(hit))
+            v2 = V[k2][j] if k2 in bodies else 0.0          # a resting object or the robot's body: the object's own speed
+            ev.append(Event("contact", k, k2, float(times[j]), tuple(tracks[k][i][j]),
+                            float(np.linalg.norm(V[k][j] - v2))))
     return ev
-
-
-def _box_gap(P, C, half, yaw: float = 0.0) -> np.ndarray:
-    """Distance from points P to a box of half extents `half` centred at C (both (T, 3)), turned by yaw about z."""
-    D = P - C
-    c, s = math.cos(yaw), math.sin(yaw)
-    D = np.c_[c * D[:, 0] + s * D[:, 1], -s * D[:, 0] + c * D[:, 1], D[:, 2]]     # into the box's frame
-    q = np.abs(D) - np.asarray(half)
-    return np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(np.max(q, axis=1), 0)
