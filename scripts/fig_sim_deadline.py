@@ -16,13 +16,12 @@ import matplotlib.pyplot as plt   # noqa: E402
 
 T = Path.home() / "pglpa_trials"
 BINS = [(1.5, 2.5), (2.5, 3.5), (4.0, 5.0), (5.0, 6.0)]
-BIG = ("sim_1201_big_main",)
-NOREFLEX = ("sim_1201_big_noreflex",) if (T / "sim_1201_big_noreflex" / "trials.jsonl").exists() \
-    else ("sim_1201_final_abl", "sim_1201_final_s1l")            # the 30-launch run until the 100-launch one is in
+MAIN = ("simF_main",)                              # the held-out launches (seed 1), N = 8
+NOREFLEX = ("simF_noreflex",)
 SERIES = [  # label, method, files, colour, marker, line style
-    ("PGLPA (full)", "pglpa_full", BIG, "#0072B2", "o", "-"),
-    ("Mean-state rollout ($N{=}1$)", "n1", BIG, "#AA4499", "D", "-."),
-    ("Reactive-TTC", "reactive_ttc", BIG, "#D55E00", "s", "--"),
+    ("PGLPA (full, $N{=}8$)", "pglpa_full", MAIN, "#0072B2", "o", "-"),
+    ("$N{=}16$", "n16", MAIN, "#AA4499", "D", "-."),
+    ("Reactive-TTC", "reactive_ttc", MAIN, "#D55E00", "s", "--"),
     ("No reflex path", "no_reflex", NOREFLEX, "#009E73", "^", ":"),
 ]
 
@@ -44,11 +43,13 @@ def main():
     fig, ax = plt.subplots(figsize=(3.4, 2.2))
     xs = list(range(len(BINS)))
     for label, method, files, col, mk, ls in SERIES:
+        if not all((T / f / "trials.jsonl").exists() for f in files):
+            print("not there yet:", label); continue
         R = rows(files, method)
-        ys, ns = [], []
-        for lo, hi in BINS:
-            q = [s for t, s in R if lo <= t < hi]
-            ys.append(100 * sum(q) / len(q)); ns.append(len(q))
+        Q = [[s for t, s in R if lo <= t < hi] for lo, hi in BINS]
+        if not all(Q):
+            print("not complete yet:", label); continue
+        ys, ns = [100 * sum(q) / len(q) for q in Q], [len(q) for q in Q]
         ax.plot(xs, ys, ls, color=col, marker=mk, ms=4.5, lw=1.3, label=label, clip_on=False)
         print(label, [f"{y:.0f}% (n={n})" for y, n in zip(ys, ns)])
     ax.set_xticks(xs, [f"{lo:g}–{hi:g}" for lo, hi in BINS])

@@ -26,7 +26,10 @@ SCHEMA = {
         "v": {"type": "integer", "minimum": 0},
         "push_direction": {"type": "string", "enum": ["left", "right", "away from the robot", "toward the robot"]},
     },
-    "required": ["intervene", "reason", "skill", "arm", "u", "v", "push_direction"],
+    # push_direction is not required: asked for it after a BLOCK call the model would not write it, the grammar would
+    # not let it close the object, and it filled its token budget with whitespace (12/2: 17% of one-frame and 48% of
+    # two-frame replies lost that way, some of them 'intervene: true')
+    "required": ["intervene", "reason", "skill", "arm", "u", "v"],
 }
 
 PROMPT = ("You control a two-armed robot standing at a table; this is its head camera's view ({w} x {h} pixels). "
@@ -78,7 +81,7 @@ def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=No
     else:
         p = _ray_to_plane(T_WC, frame["K"], uv, skills.PADDLE_HALF[2])
         fwd = robot.T_W_body[:3, 0]; left = robot.T_W_body[:3, 1]    # the robot's own directions in W
-        d = {"left": left, "right": -left, "away from the robot": fwd, "toward the robot": -fwd}[ans["push_direction"]]
+        d = {"left": left, "right": -left, "away from the robot": fwd, "toward the robot": -fwd}[ans.get("push_direction", "away from the robot")]
         a = Action("PUSH", {"contact": p.tolist(), "direction": [float(d[0]), float(d[1]), 0.0], "pixel": uv.tolist(),
                             "radius": 0.03}, skills.t_move(robot, arm, p), arm)
     if not skills.feasible(robot, a):
