@@ -92,7 +92,10 @@ def mover_of(R: rollout.Rollouts, weights, belief, hazard: str) -> str:
         h = harm_events(ev, weights, belief)
         if h:
             e = min(h, key=lambda e: e.t)
-            pair = [x for x in (e.a, e.b) if x in objs] if e.kind == "contact" else [e.a]
+            # ... among the bodies the rollouts moved: one the focused subgraph left standing has no path to act on
+            # (12/3, state perception, seed 5 hit-or-miss #8: the subgraph held only the bottle, the rollouts had the
+            # bottle touch the standing can, the can was the faster in the belief, and its track did not exist)
+            pair = [x for x in (e.a, e.b) if x in R.tracks] if e.kind == "contact" else [e.a]
             who.append(max(pair, key=lambda x: float(np.linalg.norm(objs[x].v))))
     return max(set(who), key=who.count) if who else hazard
 
