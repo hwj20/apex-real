@@ -151,7 +151,9 @@ def render(belief: SceneBelief, sub, screen) -> str:
                      f"involving the {haz.label} (id {haz.id}, the endangered object), about {screen.tau:.2f} s from now.")
     lines.append("Candidate interventions (simulated on the same futures):")
     for k, (a, o) in enumerate(screen.candidates):
-        lines.append(f"[{k}] {a.skill} with the {a.arm} arm: harm still in {o.p_harm * 100:.0f}% of futures, time "
+        dy = a.params.get("base_dy", 0.0)
+        move = f" after the base shifts {abs(dy) * 100:.0f} cm to its {'left' if dy > 0 else 'right'}" if dy else ""
+        lines.append(f"[{k}] {a.skill} with the {a.arm} arm{move}: harm still in {o.p_harm * 100:.0f}% of futures, time "
                      f"margin {o.time_margin:.2f} s, closest pass to other objects {o.min_clearance:.2f} m"
                      + (f", side effects: {'; '.join(o.side_effects)}" if o.side_effects else ""))
     return "\n".join(lines)
@@ -195,14 +197,27 @@ def decision_schema(belief: SceneBelief, hazard: str | None) -> dict:
     return sch
 
 
-def arbitrate(belief: SceneBelief, sub, screen) -> tuple[Decision, dict]:
-    """-> (Decision, record for llm.json: prompt, raw reply, latency)."""
-    vocab = "\n".join(f"- {k}: {v}" for k, v in PREDICATES.items())
+CHOICE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["intervene", "reason", "candidate"],
+                 "properties": {"intervene": {"type": "boolean"}, "reason": {"type": "string", "maxLength": 200},
+                                "candidate": {"type": "integer"}}}
+
+
+def arbitrate(belief: SceneBelief, sub, screen, constraints: bool = False) -> tuple[Decision, dict]:
+    """-> (Decision, record for llm.json: prompt, raw reply, latency).
+    constraints: also ask for predicates the motion must respect (only Stage II reads them). Without Stage II the
+    model is asked for what is used and no more: whether, why, which (12/2, the robot: the unused list of
+    constraints made a reply take 1.45 s where the answer itself takes about half of that)."""
     prompt = (f"You supervise a robot that is busy with its own task. Something on the table may come to harm. "
               f"Decide whether the robot should step in, and if so with which candidate.\n\n{render(belief, sub, screen)}"
               f"\n\nAnswer: intervene (true/false), a one-sentence reason, the index of the best candidate (-1 if "
-              f"none), and any constraints the motion must respect, chosen only from this list:\n{vocab}")
-    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard), max_tokens=300)
+              f"none)")
+    if constraints:
+        vocab = "\n".join(f"- {k}: {v}" for k, v in PREDICATES.items())
+        prompt += f", and any constraints the motion must respect, chosen only from this list:\n{vocab}"
+    else:
+        prompt += "."
+    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard) if constraints else CHOICE_SCHEMA,
+                             max_tokens=300 if constraints else 120)
     k = int(ans.get("candidate", -1))
     ok = 0 <= k < len(screen.candidates)
     cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]

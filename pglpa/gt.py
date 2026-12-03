@@ -253,18 +253,28 @@ JUDGE_PROMPT = ("Two photos of the same table from a fixed camera: the first bef
                 "compared with the first photo? Give the reason in one short sentence first.")
 
 
-def judge(trial_dir, mover: str, bystander: str) -> dict:
-    """The trial's outcome by the vision-language model, from the ground-truth camera's first and last frame (12/2).
-    The markerless blob tracker above was made for an empty scene seen from above; with the camera at the table's
-    side and the person who pushes sitting in view, it called a fall when nothing moved and none when the can left
-    the table. -> {'fell', 'touched', 'events', 'judge': the model's answer}. 'touched' is what can be seen
-    afterwards: a bottle that was moved or knocked over (a touch that leaves it in place does not show)."""
+def judge(trial_dir, mover: str, bystander: str, looks: int = 1) -> dict:
+    """The trial's outcome by the vision-language model, from the ground-truth camera (12/2). The markerless blob
+    tracker above was made for an empty scene seen from above; with the camera at the table's side and the person
+    who pushes in view, it called a fall when nothing moved and none when the can left the table.
+    The first frame is 'before' and the last frame 'after'. So nobody may touch the objects until the recording has
+    ended (12/2: a can that fell and was put back by hand before the end counted as never having left; the runner
+    says when it is over). looks > 1 also asks about frames in between and calls a fall if the can is gone in any of
+    them - on 12/2 that was not dependable (a hand in front of the can reads as 'gone'), so it is not the default.
+    -> {'fell', 'touched', 'events', 'judge': the model's answers}. 'touched' is what can be seen afterwards: a
+    bottle that was moved or knocked over (a touch that leaves it in place does not show)."""
     from . import llm
     files = sorted(Path(trial_dir, "gt_cam").glob("*.jpg"), key=lambda p: float(p.stem))
     if len(files) < 2:
         raise ValueError("no ground-truth frames")
-    jpgs = [cv2.imencode(".jpg", cv2.resize(cv2.imread(str(f)), (960, 540)))[1].tobytes() for f in (files[0], files[-1])]
-    ans, _, _ = llm.chat_json(JUDGE_PROMPT.format(mover=mover, bystander=bystander), JUDGE_SCHEMA, max_tokens=120,
-                              timeout=30.0, image_jpg=jpgs)
-    fell, touched = not ans["can_on_table"], bool(ans["bottle_changed"])
-    return {"fell": fell, "touched": touched, "events": ["fall"] * fell + ["contact"] * touched, "judge": ans}
+
+    def jpg(f):
+        return cv2.imencode(".jpg", cv2.resize(cv2.imread(str(f)), (960, 540)))[1].tobytes()
+    first, answers = jpg(files[0]), []
+    for i in ([len(files) - 1] if looks == 1 else np.linspace(len(files) // 3, len(files) - 1, looks).astype(int)):
+        ans, _, _ = llm.chat_json(JUDGE_PROMPT.format(mover=mover, bystander=bystander), JUDGE_SCHEMA, max_tokens=120,
+                                  timeout=30.0, image_jpg=[first, jpg(files[i])])
+        answers.append({"t": float(files[i].stem) - float(files[0].stem), **ans})
+    fell = any(not a["can_on_table"] for a in answers)
+    touched = any(a["bottle_changed"] for a in answers)
+    return {"fell": fell, "touched": touched, "events": ["fall"] * fell + ["contact"] * touched, "judge": answers}

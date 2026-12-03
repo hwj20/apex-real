@@ -82,9 +82,9 @@ class PGLPA:
                 bare = stage1.Screen(scr.p_null, scr.tau, scr.hazard,
                                      [(a, o.__class__(np.nan, o.time_margin, np.nan, 0.0)) for a, o in scr.candidates],
                                      scr.null_rollouts)
-                d, rec = llm.arbitrate(belief, sub, bare)
+                d, rec = llm.arbitrate(belief, sub, bare, constraints=self.method == "pglpa_full")
             else:
-                d, rec = llm.arbitrate(belief, sub, scr)
+                d, rec = llm.arbitrate(belief, sub, scr, constraints=self.method == "pglpa_full")
         self.calls["llm"] += 1
         action = scr.candidates[d.candidate_idx][0] if d.intervene else None
         rec2 = None
