@@ -36,7 +36,7 @@ def open_cam(dev: int, exposure: int | None = EXPOSURE) -> cv2.VideoCapture:
     return cap
 
 
-WORK = (-0.12, 0.60, -0.36, 0.30)        # m in W (x0, x1, y0, y1): the stretch of table top the trials use, to just
+WORK = (-0.12, 0.60, -0.36, 0.38)        # m in W (x0, x1, y0, y1): the stretch of table top the trials use, to just
                                          # past the robot's edge (to see a can leave) and to the far edge
 TALL = (-0.06, 0.50, -0.36, 0.06, 0.22)  # (x0, x1, y0, y1, height): where the standing bottle and the robot's hand are
 
@@ -246,14 +246,13 @@ JUDGE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["r
                 "properties": {"reason": {"type": "string", "maxLength": 200},
                                "can_on_table": {"type": "boolean"}, "bottle_changed": {"type": "boolean"}}}
 JUDGE_PROMPT = ("Two photos of the same table from a fixed camera: the first before, the second after something "
-                "happened. On the table top there are a {mover} lying on its side and a {bystander} standing upright "
-                "(square black-and-white markers are stuck flat on the table: ignore them, and ignore any person). "
+                "happened. In the first photo a {mover} lies on its side on the table top{also} (square "
+                "black-and-white markers are stuck flat on the table: ignore them, and ignore any hand or arm). "
                 "Look at the second photo. can_on_table: is the {mover} still on the table top (true), or is it gone "
-                "from the table top (false)? bottle_changed: has the {bystander} moved from its place or fallen over, "
-                "compared with the first photo? Give the reason in one short sentence first.")
+                "from the table top (false)? bottle_changed: {other} Give the reason in one short sentence first.")
 
 
-def judge(trial_dir, mover: str, bystander: str, looks: int = 1) -> dict:
+def judge(trial_dir, mover: str, bystander: str | None, looks: int = 1) -> dict:
     """The trial's outcome by the vision-language model, from the ground-truth camera (12/2). The markerless blob
     tracker above was made for an empty scene seen from above; with the camera at the table's side and the person
     who pushes in view, it called a fall when nothing moved and none when the can left the table.
@@ -272,7 +271,12 @@ def judge(trial_dir, mover: str, bystander: str, looks: int = 1) -> dict:
         return cv2.imencode(".jpg", cv2.resize(cv2.imread(str(f)), (960, 540)))[1].tobytes()
     first, answers = jpg(files[0]), []
     for i in ([len(files) - 1] if looks == 1 else np.linspace(len(files) // 3, len(files) - 1, looks).astype(int)):
-        ans, _, _ = llm.chat_json(JUDGE_PROMPT.format(mover=mover, bystander=bystander), JUDGE_SCHEMA, max_tokens=120,
+        prompt = JUDGE_PROMPT.format(                      # only what is on the table is asked about (12/2: asked
+            mover=mover,                                   # about a bottle that had been taken away, it also got
+            also=f" and a {bystander} stands upright" if bystander else "",                       # the can wrong)
+            other=(f"has the {bystander} moved from its place or fallen over, compared with the first photo?"
+                   if bystander else "answer false."))
+        ans, _, _ = llm.chat_json(prompt, JUDGE_SCHEMA, max_tokens=120,
                                   timeout=30.0, image_jpg=[first, jpg(files[i])])
         answers.append({"t": float(files[i].stem) - float(files[0].stem), **ans})
     fell = any(not a["can_on_table"] for a in answers)

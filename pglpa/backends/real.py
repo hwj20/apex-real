@@ -44,7 +44,7 @@ class RealBackend:
         self.trial = Trial(None, object=obj, arm=arm, backend=perception, setup=scene_config.describe(), **meta)
         self.state0 = self.r.state()
         self.timing, self.frames, self.latest, self.seen = [], [], None, None
-        self.ex, self.method, self.fetcher = None, None, None
+        self.ex, self.method, self.fetcher, self.first = None, None, None, None
         self.stop, self.stats, self.gtt = threading.Event(), {}, None
         if gt_cam is not None:
             self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats, scene_config.TABLE),
@@ -103,6 +103,8 @@ class RealBackend:
             self.trial.meta["T_W_body"] = self.robot.T_W_body.tolist(); self.trial.write("meta.json", self.trial.meta)
         self.trial.append("beliefs.jsonl", b)
         self.latest = b
+        if self.first is None and len(b.objects):
+            self.first = b                                 # what stood on the table when the trial began
         self.frames = (self.frames + [(f["t"], f["bgr"])])[-8:]
         F = list(self.frames)
 
@@ -168,7 +170,9 @@ class RealBackend:
             try:                                           # labelled from the ground-truth camera, no operator:
                 objs = self.per.model.objects              # the vision-language model on its first and last frame
                 mover = next(o for o in objs.values() if self.obj in (o.id, o.label))
-                other = next((o.label for o in objs.values() if o is not mover), "other object")
+                there = {o.id for o in self.first.objects} if self.first is not None else set()
+                other = next((o.label for o in objs.values() if o is not mover and o.id in there
+                              and o.geom.size[-1] > 0.05), None)       # a standing thing that was on the table
                 out = gt.judge(self.trial.dir, mover.label, other)
             except Exception as e:                         # noqa: BLE001 - keep the trial; label it later (e1_label)
                 out["error"] = f"{type(e).__name__}: {e}"
