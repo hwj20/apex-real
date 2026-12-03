@@ -30,7 +30,7 @@ def screen_record(scr) -> dict:
 
 
 class RealBackend:
-    def __init__(self, obj: str, model_dir: Path, arm: bool = False, perception: str = "gaussian", width: int = 1280,
+    def __init__(self, obj: str, model_dir: Path, arm: bool = False, perception: str = "gaussian", width: int = 640,
                  gt_cam: int | None = 0, seconds: float = 10.0, locate_s: float = 8.0, **meta):
         from xlerobot_api import client
         self.r = client.XLeRobot()
@@ -44,7 +44,7 @@ class RealBackend:
         self.trial = Trial(None, object=obj, arm=arm, backend=perception, setup=scene_config.describe(), **meta)
         self.state0 = self.r.state()
         self.timing, self.frames, self.latest, self.seen = [], [], None, None
-        self.ex, self.method = None, None
+        self.ex, self.method, self.fetcher = None, None, None
         self.stop, self.stats, self.gtt = threading.Event(), {}, None
         if gt_cam is not None:
             self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats), daemon=True)
@@ -62,9 +62,33 @@ class RealBackend:
     def now(self) -> float:
         return now()
 
+    def _fetch(self) -> None:
+        """The head's frames, one after another, on their own thread: the loop always works on the newest one.
+        (12/2, first hand push: fetching inside the loop at 1280 px gave 3 frames a second; a can pushed to 0.3 m/s
+        moved 10 cm between frames, past the tracker's 2 cm gate, and was lost. 640 px arrive in 0.14 s.)"""
+        from xlerobot_api import client
+        r = client.XLeRobot()                              # its own connection
+        while not self.stop.is_set():
+            try:
+                f = r.rgbdt(self.width)
+            except Exception as e:                         # a dropped request: the next one
+                print("frame fetch failed:", repr(e)[:80], flush=True)
+                time.sleep(0.05)
+                continue
+            with self.fresh:
+                self.newest = f
+                self.fresh.notify_all()
+
     def observe(self):
         t_req = now()
-        f = self.r.rgbdt(self.width)
+        if self.fetcher is None:
+            self.fresh, self.newest, self.taken = threading.Condition(), None, None
+            self.fetcher = threading.Thread(target=self._fetch, daemon=True)
+            self.fetcher.start()
+        with self.fresh:                                   # the newest frame not yet worked on
+            if not self.fresh.wait_for(lambda: self.newest is not None and self.newest is not self.taken, timeout=2.0):
+                return None
+            f = self.taken = self.newest
         f["t"] = pi_to_ws(f["t"])
         self.timing.append({"stage": "frame", "t0": t_req, "t1": now(), "dt": now() - t_req, "age": now() - f["t"]})
         self.trial.frame(f)
@@ -140,16 +164,17 @@ class RealBackend:
         if self.gtt is not None:
             self.gtt.join(5)
             self.trial.meta.update(**self.stats)
-            try:                                           # labelled from the ground-truth camera, no operator
-                res = gt.outcome(self.trial.dir, self.obj, self.model_dir, scene_config.TABLE, "S1")
-                ev = [e["event"] for e in res.get("all", [])]
-                out = {"fell": "fall" in ev, "touched": any(e.startswith("contact") for e in ev), "events": ev}
+            try:                                           # labelled from the ground-truth camera, no operator:
+                objs = self.per.model.objects              # the vision-language model on its first and last frame
+                mover = next(o for o in objs.values() if self.obj in (o.id, o.label))
+                other = next((o.label for o in objs.values() if o is not mover), "other object")
+                out = gt.judge(self.trial.dir, mover.label, other)
             except Exception as e:                         # noqa: BLE001 - keep the trial; label it later (e1_label)
                 out["error"] = f"{type(e).__name__}: {e}"
         end = {"outcome": out, "success": api.success(scenario, out, acted)}
         self.trial.meta["scenario"] = scenario
         self.trial.write("meta.json", self.trial.meta)
-        self.trial.write("outcome.json", {**end, "labelled_by": "gt_cam_auto", "t": time.time()})
+        self.trial.write("outcome.json", {**end, "labelled_by": "gt_cam_vlm", "t": time.time()})
         self.dir = self.trial.dir
         self.trial.close()
         return {**end, "trial": str(self.dir), "exec": self.ex.result if self.ex else None}

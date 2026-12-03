@@ -203,3 +203,31 @@ def label(times: np.ndarray, P: dict, obj: str, support, radius: dict) -> dict: 
 
 
 label_fn = label
+
+
+JUDGE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["reason", "can_on_table", "bottle_changed"],
+                "properties": {"reason": {"type": "string", "maxLength": 200},
+                               "can_on_table": {"type": "boolean"}, "bottle_changed": {"type": "boolean"}}}
+JUDGE_PROMPT = ("Two photos of the same table from a fixed camera: the first before, the second after something "
+                "happened. On the table top there are a {mover} lying on its side and a {bystander} standing upright "
+                "(square black-and-white markers are stuck flat on the table: ignore them, and ignore any person). "
+                "Look at the second photo. can_on_table: is the {mover} still on the table top (true), or is it gone "
+                "from the table top (false)? bottle_changed: has the {bystander} moved from its place or fallen over, "
+                "compared with the first photo? Give the reason in one short sentence first.")
+
+
+def judge(trial_dir, mover: str, bystander: str) -> dict:
+    """The trial's outcome by the vision-language model, from the ground-truth camera's first and last frame (12/2).
+    The markerless blob tracker above was made for an empty scene seen from above; with the camera at the table's
+    side and the person who pushes sitting in view, it called a fall when nothing moved and none when the can left
+    the table. -> {'fell', 'touched', 'events', 'judge': the model's answer}. 'touched' is what can be seen
+    afterwards: a bottle that was moved or knocked over (a touch that leaves it in place does not show)."""
+    from . import llm
+    files = sorted(Path(trial_dir, "gt_cam").glob("*.jpg"), key=lambda p: float(p.stem))
+    if len(files) < 2:
+        raise ValueError("no ground-truth frames")
+    jpgs = [cv2.imencode(".jpg", cv2.resize(cv2.imread(str(f)), (960, 540)))[1].tobytes() for f in (files[0], files[-1])]
+    ans, _, _ = llm.chat_json(JUDGE_PROMPT.format(mover=mover, bystander=bystander), JUDGE_SCHEMA, max_tokens=120,
+                              timeout=30.0, image_jpg=jpgs)
+    fell, touched = not ans["can_on_table"], bool(ans["bottle_changed"])
+    return {"fell": fell, "touched": touched, "events": ["fall"] * fell + ["contact"] * touched, "judge": ans}
