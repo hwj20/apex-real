@@ -5,6 +5,10 @@ Hazards (something comes to harm if nobody acts): S1 fall, S1L its slow tier, S2
 of the arm's reach, S5H a can knocked off by another. Benign (doing nothing is right): S3 (half: a block in the can's way stops it, half: a soft toy falls),
 and the launches of S2X that miss (S2X: the can's line passes the bottle 0-16 cm to the side; half hit, half miss). Exploratory: S5H / S5B, a can rolling into another
 (S5B: a light one stops against a heavy one) - the language model's mass ranges do not tell full from empty (12/2).
+S6 (12/3, exploratory, not in the paper): S1L with the robot 12 cm closer and the bottle standing beside the can's path where
+the arm works. On development launches with Gaussian perception it separates nothing (rule 11/12, the method 10/12):
+the arm comes straight out from the shoulder and does not pass over a bottle 9-16 cm beside the path. With noisy
+state the rule took the jittering bottle for an approaching body and laid its arm on it (2/12).
 """
 from __future__ import annotations
 
@@ -12,10 +16,10 @@ import numpy as np
 
 from .backends.sim import S2_BOTTLE
 
-SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9}
-ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12}   # m toward the table: where the robot stands for the knock scenarios
+SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9, "S6": 10}
+ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12, "S6": 0.12}   # m toward the table: where the robot stands for the knock scenarios
 MIXED = ("S2X",)                          # launches part hazard, part benign: each carries 'harmful'
-HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.45}  # rad, + = left: the head turned to hold both the bottle and the can's start in
+HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.45, "S6": -0.30}  # rad, + = left: the head turned to hold both the bottle and the can's start in
                                         # the image (12/2: looking straight ahead, the can started outside it)
 
 
@@ -38,6 +42,22 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         v = rng.uniform(0.10, 0.25)
         return rolled({"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label,
                        "tau_nom": (y0 - edge_y) / (v * -np.sin(head))}, rng)
+    if scen == "S6":
+        # beside the path (12/3): the fall of S1L with the robot 12 cm closer, so that the arm can bar the path along
+        # its last 15 cm, and the glass bottle standing somewhere in that stretch, 9-16 cm to one side of the can's
+        # line (a touch needs under 7.4 cm: the can rolls by it and off the table). What has to be done is S1L's;
+        # what it takes to do it is different: a bar laid across the path, or the arm on its way there, may meet
+        # the bottle - whether a given bar does is a matter of where the arm comes from, in centimetres.
+        x0, y0 = rng.uniform(0.24, 0.40), rng.uniform(0.14, 0.20)
+        head = np.radians(-90 + rng.uniform(-6, 6))
+        v = rng.uniform(0.10, 0.25)
+        u = np.array([np.cos(head), np.sin(head)])
+        yb = edge_y + rng.uniform(0.05, 0.13)
+        on_line = np.array([x0, y0]) + u * (yb - y0) / u[1]
+        side = rng.choice([-1.0, 1.0]) * rng.uniform(0.09, 0.16)
+        b = on_line + side * np.array([-u[1], u[0]])
+        return rolled({"p": [x0, y0], "v": (v * u).tolist(), "label": can.label, "bottle_xy": b.tolist(),
+                       "tau_nom": (y0 - edge_y) / (v * -u[1]), "offset": float(side)}, rng)
     if scen in ("S2", "S2L", "S2X"):
         # the glass bottle stands near the robot's edge (S2_BOTTLE), inside the arm's reach: where it rested for the
         # scene model (y -0.11) the can's whole path ran 45 cm from the shoulder, beyond its 36 cm (12/1 sim)
