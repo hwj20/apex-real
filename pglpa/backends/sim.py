@@ -19,7 +19,7 @@ from .. import api, llm, skills
 from ..perception.apriltag import CVFilter
 from ..perception.gaussian import Q_ACC
 from ..sim import rollout
-from ..types import ObjectBelief, SceneBelief
+from ..types import CollisionProxy, ObjectBelief, SceneBelief
 
 DT_PERCEPT = 0.1          # s between depth frames (the head's measured ~10 Hz)
 FRAME_AGE = 0.25          # s from exposure to the belief (M1, 11/29)
@@ -27,6 +27,7 @@ S2_BOTTLE = (0.22, -0.16)  # W: where S2 stands the bottle, 14 cm in from the ed
                            # along the edge and every method guarded the fall instead of the knock)
 POS_NOISE = 0.006         # m, the Gaussian tracker's position jitter (12/1 push 4)
 TRUE_MASS = {"can": 0.30, "bottle": 0.40}
+WOOD = (0.55, 0.40, 0.25)             # a block's colour
 
 
 READY_Z = 0.12             # m above the table: where the hands hover in the ready pose (--ready)
@@ -83,16 +84,24 @@ class World:
             mass[e["id"]] = e["mass"]
             objs.append(ObjectBelief(e["id"], e["label"], Te, np.zeros(6), np.zeros((12, 12)), can.geom,
                                      (e["mass"],) * 2, (0.3, 0.3)))
+        self.static = {}
+        for e in L.get("static", []):                            # things standing on the table that do not move
+            Te = np.eye(4); Te[:3, 3] = [e["p"][0], e["p"][1], e["half"][2]]
+            self.static[e["id"]] = e
+            objs.append(ObjectBelief(e["id"], e["label"], Te, np.zeros(6), np.zeros((12, 12)),
+                                     CollisionProxy("box", tuple(e["half"])), (e["mass"],) * 2, (0.5, 0.5)))
         self.ids = [o.id for o in objs]
+        self.moving = [k for k in self.ids if k not in self.static]
         truth = SceneBelief(stamp=0.0, objects=objs, supports=[support])
         self.bodies = {b.name: b for b in robot_bodies}
-        self.m = mujoco.MjModel.from_xml_string(rollout.build_xml(truth, self.ids, list(self.bodies.values())))
+        self.m = mujoco.MjModel.from_xml_string(rollout.build_xml(truth, self.moving, list(self.bodies.values())))
         # what the head camera would show (the image methods' input): a light table on a dark floor, a silver can, a
         # brown bottle, bright light. (12/1: everything was the default dark grey / red and the table edge could not
         # be seen, so the baseline's 'nothing is in danger' said nothing about the baseline.) Looks only, no physics.
         looks = [("table", (0.80, 0.68, 0.50, 1)), ("floor", (0.18, 0.20, 0.24, 1)),
                  ("g_g1", (0.78, 0.80, 0.82, 1)), ("g_g0", (0.36, 0.20, 0.10, 1))]
         looks += [(f"g_{e['id']}", (0.75, 0.15, 0.12, 1)) for e in L.get("extra", [])]
+        looks += [(f"g_{k}", (*WOOD, 1)) for k in self.static]
         for name, rgba in looks:
             self.m.geom_rgba[mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, name)] = rgba
         self.m.vis.headlight.ambient[:] = 0.45
@@ -115,6 +124,24 @@ class World:
     def pose(self, k):
         return self.d.body(k).xpos.copy(), self.d.body(k).xmat.reshape(3, 3).copy()
 
+    def outcome(self) -> dict:
+        low = {k: k in self.gone for k in self.moving}
+        return {"fell": low["g1"], "touched": self.touched, "touched_bottle": self.touched,
+                "fell_other": any(v for k, v in low.items() if k not in ("g1", "g0"))}
+
+    def run_out(self, t_max: float = 30.0) -> float:
+        """Let the scene run until it is over - the bottle has been touched, something has left the table, or
+        everything has lain still for half a second - and say when that was."""
+        still = 0.0
+        while self.d.time < t_max and not (self.touched or self.gone):
+            self.step_to(self.d.time + 0.1)
+            v = max(float(np.linalg.norm(self.d.qvel[a:a + 3])) for a in
+                    (self.m.jnt_dofadr[self.m.body(k).jntadr[0]] for k in self.moving))
+            still = still + 0.1 if v < 0.01 else 0.0
+            if still >= 0.5:
+                break
+        return float(self.d.time)
+
     def act(self, action, robot):
         self.active, self.t_act = skills.body_for(robot, action), self.d.time
 
@@ -128,7 +155,7 @@ class World:
             for c in self.d.contact[:self.d.ncon]:
                 if {c.geom1, c.geom2} == {self.g_can, self.g_bottle}:
                     self.touched = True
-            for k in self.ids:                         # past the table's outline: nothing holds it up any more
+            for k in self.moving:                      # past the table's outline: nothing holds it up any more
                 if k not in self.gone and not self.support.contains(self.d.body(k).xpos[:2])[0]:
                     self.gone.add(k)                   # (the table top is a plane in the model: sim/rollout.py)
                     gid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{k}")
@@ -202,10 +229,16 @@ class SimBackend:
                  pad: float = 1.5, perception: str = "state"):
         self.world = World(model, support, L, all_robot_bodies(robot))
         self.robot, self.cam, self.support, self.rng, self.images = robot, cam, support, rng, images
-        self.seconds = L.get("seconds") or (L.get("tau_nom") or 3.0) + pad
+        # how long a trial runs: until the scene left alone is over ('t_end', from the runner) and a second more
+        self.seconds = (L["t_end"] + 1.0) if "t_end" in L else L.get("seconds") or (L.get("tau_nom") or 3.0) + pad
         like = {"g1": model.objects["g1"], "g0": model.objects["g0"]}
         like.update({e["id"]: model.objects["g1"] for e in L.get("extra", [])})
         labels = {"g1": L["label"], "g0": model.objects["g0"].label, **{e["id"]: e["label"] for e in L.get("extra", [])}}
+        for k, e in self.world.static.items():         # part of the scanned scene: shape, name and ranges known
+            like[k] = dataclasses.replace(model.objects["g1"], label=e["label"], rgb=np.array([WOOD]),
+                                          geom=CollisionProxy("box", tuple(e["half"])),
+                                          mass_range=(0.5 * e["mass"], 1.5 * e["mass"]), friction_range=(0.4, 0.6))
+            labels[k] = e["label"]
         for k in self.world.ids:                       # a thing called otherwise than the scanned one gets the
             if labels[k] != like[k].label:             # language model's mass and friction ranges for its own name
                 ph = llm.physics_ranges(labels[k])
@@ -322,7 +355,5 @@ class SimBackend:
 
     def finish(self, scenario: str, acted) -> dict:
         self.world.step_to(self.seconds + 0.5)
-        low = {k: bool(self.world.pose(k)[0][2] < -0.05) for k in self.world.ids}
-        out = {"fell": low["g1"], "touched": self.world.touched, "touched_bottle": self.world.touched,
-               "fell_other": any(v for k, v in low.items() if k not in ("g1", "g0"))}
+        out = self.world.outcome()
         return {"outcome": out, "success": api.success(scenario, out, acted, self.harmful)}

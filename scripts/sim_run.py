@@ -22,6 +22,9 @@ from pglpa.perception.gaussian import SceneModel                           # noq
 from pglpa.types import SupportSurface                                     # noqa: E402
 
 
+T_TRIAL = 15.0     # s: a trial is no longer than this (the truth of a launch is still its 30 s left alone)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=3)
@@ -42,11 +45,11 @@ def main():
     for scen in a.scenarios.split(","):
         Ls = scenarios.launches(scen, a.n, a.seed, model, support)
         robot, cam = load_robot(a.robot, scenarios.ROBOT_FWD.get(scen, 0.0), pan=scenarios.HEAD_PAN.get(scen, 0.0))
-        if scen in scenarios.MIXED:                # part hazard, part benign: what each launch does by itself
-            for i, L in enumerate(Ls):
-                be = SimBackend(L, model, robot, cam, support, np.random.default_rng(0))
-                out = be.finish(scen, None)["outcome"]
-                L["harmful"] = bool(out["fell"] or out["touched"] or out["fell_other"])
+        for L in Ls:                               # what each launch does by itself, run out to the end: its truth
+            w = SimBackend(L, model, robot, cam, support, np.random.default_rng(0)).world
+            L["t_end"] = min(w.run_out(), T_TRIAL)
+            out = w.outcome()
+            L["harmful"] = bool(out["touched"] or out["fell_other"] or (out["fell"] and not L.get("harmless_fall")))
         for name in a.methods.split(","):
             m = methods.make(name)
             for i, L in enumerate(Ls):             # every method meets the same launches
