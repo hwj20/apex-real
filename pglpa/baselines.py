@@ -8,6 +8,7 @@ or the contact's height) in W through the same camera pose the other methods use
 from __future__ import annotations
 
 import base64
+import json
 import os
 
 import cv2
@@ -237,3 +238,133 @@ class VLAHand:
         act = Action("HAND", {"point": p.tolist()}, VLA_STEP, self.arm)
         return StepResult(Decision(True, "vla step", 0, path="full"), act,
                           llm_record={"action": a["action"], "latency_s": a.get("seconds")}, timing=T.records)
+
+
+# ---------------------------------------------------------------- a rule written by the language model itself
+RULE_PROMPT = (
+    "You control a two-armed robot standing at a table. The robot is busy with its own task. If something on the "
+    "table is about to come to harm (falling off the table, being hit by another object), it can step in with one "
+    "skill:\n- BLOCK(arm, x, y): lower one arm onto the table so that the forearm, a bar about {bar:.2f} m long lying "
+    "across the object's path, stops a moving object at the point (x, y).\n"
+    "An arm can block at points up to {reach:.2f} m from its shoulder. After the command it starts moving {start:.2f} s "
+    "later and its hand travels at {speed:.2f} m/s from where it rests.\n\n"
+    "Write a Python function decide(state) that is called about six times per second and decides whether the robot "
+    "steps in now. state is a dict (metres and metres per second, in the table's frame; z is up):\n"
+    "  state['table']: the table top's corners [[x, y], ...]; anything whose centre passes an edge falls to the floor\n"
+    "  state['robot']: {{'shoulders': {{'left': [x, y], 'right': [x, y]}}, 'rest': {{'left': [x, y, z], 'right': [x, y, z]}}, "
+    "'reach': m, 'arm_start': s, 'arm_speed': m/s}}\n"
+    "  state['objects']: a list of {{'id': str, 'label': str (e.g. 'glass bottle'), 'kind': 'cylinder' | 'box' | 'sphere', "
+    "'size': [m, ...], 'p': [x, y, z], 'v': [vx, vy], 'decel': m/s^2 it is losing along its path or None if not known, "
+    "'driven': m/s it may still gain while it is being pushed (0 if it is not)}}\n"
+    "decide returns None to do nothing, or {{'arm': 'left' or 'right', 'x': float, 'y': float}} to block at that point. "
+    "Use only the math module. Answer with the code of the function and nothing else.")
+_SAFE = {k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k) for k in
+         ("abs", "min", "max", "range", "len", "sum", "float", "int", "sorted", "enumerate", "zip", "any", "all",
+          "round", "list", "dict", "tuple", "set", "bool", "str", "isinstance", "map", "filter", "reversed", "pow",
+          "ValueError", "ZeroDivisionError", "TypeError", "KeyError", "IndexError", "Exception")}
+_RULE = {}
+
+
+def state_dict(belief, robot: skills.RobotPose) -> dict:
+    """The scene as numbers, as state_text gives it, for a program to read."""
+    objs = []
+    for o in belief.objects:
+        known = np.isfinite(o.decel[0]) and np.isfinite(o.decel[1]) and o.decel[0] > 0
+        objs.append({"id": o.id, "label": o.label, "kind": o.geom.kind, "size": [float(x) for x in o.geom.size],
+                     "p": [float(x) for x in o.p], "v": [float(x) for x in o.twist_W[:2]],
+                     "decel": float(o.decel[0]) if known else None, "driven": float(o.driven)})
+    return {"table": [[float(p[0]), float(p[1])] for p in outline(belief.supports[0].polygon)],
+            "robot": {"shoulders": {a: [float(x) for x in robot.shoulders_W[a][:2]] for a in ("left", "right")},
+                      "rest": {a: [float(x) for x in robot.rest_W[a]] for a in ("left", "right")},
+                      "reach": block_reach(robot), "arm_start": skills.ARM_START, "arm_speed": skills.ARM_SPEED},
+            "objects": objs}
+
+
+def _code_of(reply: str) -> str:
+    """The program in a reply: the first fenced block if there is one, else the reply itself."""
+    import re
+    m = re.search(r"```(?:python)?\s*\n(.*?)```", reply, re.S)
+    return (m.group(1) if m else reply).strip() + "\n"
+
+
+RULE_TRIES = ((0.0, 0.0, None), (0.5, 0.4, 1), (0.5, 0.4, 2), (0.5, 0.4, 3), (0.5, 0.4, 4))   # temperature, frequency penalty, seed
+_PROBE = {"table": [[0.0, 0.0], [1.0, 0.0], [1.0, 0.6], [0.0, 0.6]],
+          "robot": {"shoulders": {"left": [0.3, -0.25], "right": [0.7, -0.25]}, "rest": {"left": [0.3, -0.2, -0.1], "right": [0.7, -0.2, -0.1]},
+                    "reach": 0.32, "arm_start": 0.11, "arm_speed": 0.23},
+          "objects": [{"id": "a", "label": "ball", "kind": "sphere", "size": [0.03], "p": [0.5, 0.4, 0.03], "v": [0.0, -0.2], "decel": None, "driven": 0.0},
+                      {"id": "b", "label": "cup", "kind": "cylinder", "size": [0.04, 0.05], "p": [0.2, 0.3, 0.05], "v": [0.0, 0.0], "decel": None, "driven": 0.0}]}
+
+
+def _usable(code: str) -> str | None:
+    """None if the program compiles, defines decide and answers a made-up state with None or a call; else why not.
+    It is not asked whether the answer is a good one."""
+    import math
+    ns = {"__builtins__": dict(_SAFE), "math": math, "__import__": None}
+    ns["__builtins__"]["__import__"] = lambda name, *a, **k: math if name == "math" else (_ for _ in ()).throw(ImportError(name))
+    try:
+        exec(compile(code, "<rule>", "exec"), ns)                        # noqa: S102 - the model's own rule
+        out = ns["decide"](json.loads(json.dumps(_PROBE)))
+        if out is not None and not (isinstance(out, dict) and {"arm", "x", "y"} <= set(out)):
+            return f"decide returned {type(out).__name__}"
+    except Exception as e:                                               # noqa: BLE001
+        return repr(e)[:160]
+    return None
+
+
+def rule_code(robot: skills.RobotPose) -> str:
+    """The rule's program: asked of the language model once (the model that decides in the loop, llm.MODEL) and
+    kept. The first answer that runs is taken - at temperature 0 first, then sampled (12/3: at temperature 0 the 8B
+    began a sound program and then wrote one comment line over and over to the end of its budget). Nobody edits it,
+    and no answer is chosen for how well it does."""
+    c = llm._cache()
+    key = f"rulecode|{llm.MODEL}|v2"
+    if key not in c:
+        prompt = RULE_PROMPT.format(bar=2 * skills.BARRIER_HALF[0], reach=block_reach(robot), start=skills.ARM_START,
+                                    speed=skills.ARM_SPEED)
+        tries, code = [], ""
+        for temp, pen, seed in RULE_TRIES:
+            code = _code_of(llm.chat_text(prompt, max_tokens=2500, temperature=temp, frequency_penalty=pen, seed=seed))
+            why = _usable(code)
+            tries.append({"temperature": temp, "frequency_penalty": pen, "seed": seed, "lines": code.count("\n"), "unusable": why})
+            if why is None:
+                break
+        c[key] = {"code": code if tries[-1]["unusable"] is None else "", "tries": tries}
+        llm._save(c)
+    return c[key]["code"]
+
+
+def llm_rule(belief, robot: skills.RobotPose) -> StepResult:
+    """A rule that the language model wrote for itself (12/3, the user's point: a rule written by us after seeing the
+    scenarios is not a fair stand-in for 'a rule'): its program is run at every tick on the state; the same reach
+    check and executor as the others. A program that fails on a state does nothing at that tick."""
+    T = StageTimer()
+    if "fn" not in _RULE:
+        import math
+        ns = {"__builtins__": dict(_SAFE), "math": math}
+        ns["__builtins__"]["__import__"] = lambda name, *a, **k: math if name == "math" else (_ for _ in ()).throw(ImportError(name))
+        try:
+            exec(compile(rule_code(robot), "<rule>", "exec"), ns)       # noqa: S102 - the model's own rule
+            _RULE["fn"] = ns.get("decide")
+        except Exception as e:                                           # noqa: BLE001
+            _RULE["fn"], _RULE["error"] = None, repr(e)[:200]
+    if _RULE["fn"] is None:
+        return StepResult(Decision(False, "the rule's program is not usable: " + _RULE.get("error", "no decide()"), None,
+                                   path="dismiss_graph"), None, timing=T.records)
+    with T("rule"):
+        try:
+            out = _RULE["fn"](state_dict(belief, robot))
+        except Exception as e:                                           # noqa: BLE001
+            return StepResult(Decision(False, f"rule error: {repr(e)[:120]}", None, path="dismiss_llm"), None,
+                              timing=T.records)
+    if not out:
+        return StepResult(Decision(False, "rule: nothing to do", None, path="dismiss_graph"), None, timing=T.records)
+    try:
+        arm, p = out["arm"], np.array([float(out["x"]), float(out["y"]), skills.BLOCK_Z])
+        a = Action("BLOCK", {"point": p.tolist()}, skills.t_move(robot, arm, p), arm)
+        ok = arm in ("left", "right") and skills.feasible(robot, a)
+    except Exception as e:                                               # noqa: BLE001
+        return StepResult(Decision(False, f"rule: unusable answer ({repr(e)[:80]})", None, path="dismiss_llm"), None,
+                          timing=T.records)
+    if not ok:
+        return StepResult(Decision(True, "[out of reach: not executed] rule", None, path="full"), None, timing=T.records)
+    return StepResult(Decision(True, "rule written by the language model", 0, path="full"), a, timing=T.records)

@@ -72,6 +72,18 @@ def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float =
         raise
 
 
+def chat_text(prompt: str, max_tokens: int = 1000, timeout: float = 120.0, temperature: float = 0.0,
+              frequency_penalty: float = 0.0, seed: int | None = None) -> str:
+    """A plain answer, no schema (a program the model writes: wrapped in JSON, 12/3, it ran out of its token budget
+    inside the string)."""
+    r = requests.post(f"{URL}/chat/completions", headers={"Authorization": f"Bearer {_api_key()}"},
+                      json={"model": MODEL, "max_tokens": max_tokens, "temperature": temperature,
+                            "frequency_penalty": frequency_penalty, **({"seed": seed} if seed is not None else {}),
+                            "messages": [{"role": "user", "content": prompt}]}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
 # ---------------------------------------------------------------- cached judgments
 def _cache() -> dict:
     try:

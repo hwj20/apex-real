@@ -31,7 +31,7 @@ PIPE = {  # name -> PGLPA(...) arguments
 }
 # reactive_ttc20 / reactive_ttc25: the same rule with a threshold of 2.0 / 2.5 s (its sensitivity to the one number)
 OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc", "reactive_ttc20", "reactive_ttc25",
-         "reactive_ttc_base", "reactive_ttc20_base", "vla_openvla", "none")
+         "reactive_ttc_base", "reactive_ttc20_base", "vla_openvla", "llm_rule", "none")
 NAMES = tuple(PIPE) + OTHER
 
 
@@ -82,6 +82,8 @@ class Method:
                                          base=n.endswith("_base"))
         if n == "llm_state":
             return baselines.llm_state(obs.belief, self.robot)
+        if n == "llm_rule":
+            return baselines.llm_rule(obs.belief, self.robot)
         if n.startswith("vla"):
             return self.vla.step(obs.image())
         if n.startswith("vlm"):
