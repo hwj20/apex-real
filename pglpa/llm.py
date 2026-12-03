@@ -223,8 +223,13 @@ def arbitrate(belief: SceneBelief, sub, screen, constraints: bool = False) -> tu
         prompt += f", and any constraints the motion must respect, chosen only from this list:\n{vocab}"
     else:
         prompt += "."
-    ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard) if constraints else CHOICE_SCHEMA,
-                             max_tokens=300 if constraints else 120)
+    try:
+        ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard) if constraints else CHOICE_SCHEMA,
+                                 max_tokens=300 if constraints else 200)
+    except ValueError as e:                              # a reply that is not the asked-for JSON (now and then the
+        return (Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),   # model runs
+                {"prompt": prompt, "error": str(e)[:200], "model": MODEL})       # into whitespace): no decision
+                                                                                 # this time, the next tick asks again
     k = int(ans.get("candidate", -1))
     ok = 0 <= k < len(screen.candidates)
     cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]

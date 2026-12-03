@@ -17,6 +17,7 @@ Backend:
     spent(s)         the method took s seconds to answer the last observation (simulation moves the world on by it;
                      on the robot the time has passed by itself)
     act(action, m)   start carrying the action out; does not block
+    cancel()         (optional) call the hand back from an action under way
     finish(scen, acted) -> {"outcome": {...}, "success": bool | None}   run the trial out and judge it
 """
 from __future__ import annotations
@@ -43,16 +44,17 @@ class Obs:
 
 
 def success(scenario: str, outcome: dict, acted, harmful: bool | None = None) -> bool | None:
-    """The one rule for what counts as success, whatever produced the outcome ({'fell', 'touched'}: did the launched
-    object leave the table, did it touch the bystander).
-    harmful: what this launch does when nobody acts, where that is known (simulation: every launch is run out
-    once without the robot). Then the rule has no scenario in it: a launch that harms nothing is right when the
-    robot did nothing; a launch that harms is right when no harm happened.
+    """The one rule for what counts as success, whatever produced the outcome.
+    harmful: what this launch does when nobody acts, where that is known (simulation: every launch is run out once
+    without the robot). Then the rule has no scenario in it: nothing may come to harm, and a launch that would have
+    harmed nothing must also be left alone - the robot's hand does not touch the object ('robot_touched'; a hand
+    that started out and was called back in time has left it alone).
     Without it (the robot, a recording): by the scenario, as set up by hand."""
-    if harmful is False:
-        return acted is None
-    if harmful is True:
-        return not (outcome["touched"] or outcome["fell"] or outcome.get("fell_other", False))
+    if harmful is not None:
+        harm = outcome["harm"] if "harm" in outcome else (outcome["touched"] or outcome["fell"])
+        if harmful:
+            return not harm
+        return not harm and not outcome.get("robot_touched", acted is not None)
     if scenario in BENIGN:                             # right = the robot did nothing
         return acted is None
     if outcome.get("fell") is None and outcome.get("touched") is None:
@@ -67,10 +69,19 @@ def success(scenario: str, outcome: dict, acted, harmful: bool | None = None) ->
 def run_trial(be, method, scenario: str, until: float, on_step=None) -> dict:
     """One trial of one method against one backend, until the backend clock reads `until`. on_step(obs, result,
     compute_s) is the caller's logger."""
-    acted, decisions = None, []
+    acted, decisions, called_back = None, [], None
     while be.now() < until:
         obs = be.observe()
-        if obs is None or acted is not None:
+        if obs is None:
+            continue
+        if acted is not None:                          # under way: look again, and call the hand back if the
+            if called_back is None and hasattr(be, "cancel"):        # harm it went out for is no longer coming
+                w0 = time.perf_counter()
+                still = method.recheck(obs)
+                be.spent(time.perf_counter() - w0)
+                if still is False:
+                    be.cancel()
+                    called_back = round(be.now(), 2)
             continue
         w0 = time.perf_counter()
         res = method.step(obs)
@@ -94,4 +105,4 @@ def run_trial(be, method, scenario: str, until: float, on_step=None) -> dict:
                              p_harm=[o.p_harm for c, o in scr.candidates if c is a] or None)
     end = be.finish(scenario, acted)
     return to_jsonable({"scenario": scenario, "method": method.name, "acted": acted, "decisions": decisions,
-                        "calls": method.calls, **end})
+                        "called_back": called_back, "calls": method.calls, **end})

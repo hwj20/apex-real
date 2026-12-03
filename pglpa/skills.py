@@ -32,7 +32,7 @@ T_PLAN = 0.15                          # s: perception-to-command overhead befor
 # A rollout's clock starts at the belief's stamp (the frame's exposure), but the command leaves only after the frame's
 # age at the planner and the decision itself: the arm starts T_LAG + T_PLAN after the stamp, not T_PLAN (12/1 sim:
 # barriers planned 0.55 s too early landed behind the can). Measured in M1: frame age 0.25 s, Stage I <= 0.45 s.
-FRAME_AGE = 0.25
+FRAME_AGE = 0.18                       # s, measured on the robot 12/2 (frame 0.14 + perception 0.04)
 STAGE1_S = 0.45
 T_LAG = FRAME_AGE + STAGE1_S
 PUSH_SPEED = 0.3                       # m/s along the push direction

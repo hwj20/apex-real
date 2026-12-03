@@ -15,7 +15,7 @@ from .backends.sim import S2_BOTTLE
 SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9}
 ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12}   # m toward the table: where the robot stands for the knock scenarios
 MIXED = ("S2X",)                          # launches part hazard, part benign: each carries 'harmful'
-HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.35}  # rad, + = left: the head turned to hold both the bottle and the can's start in
+HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.45}  # rad, + = left: the head turned to hold both the bottle and the can's start in
                                         # the image (12/2: looking straight ahead, the can started outside it)
 
 
@@ -29,16 +29,15 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
     """Start pose, velocity and the launched object's label for one trial of a scenario (W, the table frame)."""
     edge_y = float(support.polygon[:, 1].min())                  # the drop edge, on the robot's side
     if scen in ("S1", "S1L", "S4"):
-        # S4: where the edge is just beyond the right arm (x 0.62-0.72; it reaches the edge up to x ~0.59): one
-        # 0.15 m base step brings it in. The base is slow (0.1 m/s), so the can is too: tau 4-6 s
+        # 12/2 evening, as on the robot that day: the can starts at the table's far side and is set going toward the
+        # robot's edge, 45-52 cm away. S4: toward a stretch of edge just beyond the right arm (x 0.62-0.72; it
+        # reaches the edge up to x ~0.59), where the table is narrower.
         x0 = rng.uniform(0.62, 0.72) if scen == "S4" else rng.uniform(0.24, 0.40)
-        y0 = rng.uniform(-0.02, 0.05)
-        # S1L, the slow tier of S1 (12/1): in S1/S2/S4 every intervention was a reflex (no time to ask), so nothing
-        # there tells the full method from its ablations; with 4-6 s to the edge and the can in reach there is time
-        tau = rng.uniform(1.5, 3.5) if scen == "S1" else rng.uniform(4.0, 6.0)
-        head = np.radians(-90 + rng.uniform(-10, 10))
-        v = (y0 - edge_y) / tau / max(0.3, -np.sin(head))
-        return {"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label, "tau_nom": tau}
+        y0 = rng.uniform(0.05, 0.12) if scen == "S4" else rng.uniform(0.14, 0.20)
+        head = np.radians(-90 + rng.uniform(-6, 6))
+        v = rng.uniform(0.10, 0.25)
+        return rolled({"p": [x0, y0], "v": [v * np.cos(head), v * np.sin(head)], "label": can.label,
+                       "tau_nom": (y0 - edge_y) / (v * -np.sin(head))}, rng)
     if scen in ("S2", "S2L", "S2X"):
         # the glass bottle stands near the robot's edge (S2_BOTTLE), inside the arm's reach: where it rested for the
         # scene model (y -0.11) the can's whole path ran 45 cm from the shoulder, beyond its 36 cm (12/1 sim)
@@ -53,7 +52,7 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         far = rng.uniform(0.58, 0.64) if scen in ("S2L", "S2X") else far
         x0, y0 = b[0] + far, b[1] + rng.uniform(-0.03, 0.03)
         d = np.array([b[0] - x0, b[1] - y0]); dist = np.linalg.norm(d) - 0.09
-        speed = rng.uniform(0.12, 0.145) if scen in ("S2L", "S2X") else rng.uniform(0.13, 0.20)
+        speed = rng.uniform(0.12, 0.25) if scen in ("S2L", "S2X") else rng.uniform(0.13, 0.20)
         if scen == "S2X":
             # hit or miss (12/2): as S2L, but the can's line passes the bottle at a random 0-16 cm to its far side.
             # A touch needs under 7.4 cm (the bottle's radius plus half the can's length): about half the launches
@@ -65,12 +64,13 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
             # 12/2 evening: a wooden block stands across the table 22 cm past the bottle. Without it a can that
             # misses the bottle rolls on and off the table's end, a few seconds after the trial stopped looking:
             # the 'benign' half was a later hazard. With it a miss ends at rest against the block.
-            return {"p": [x0, y0], "v": [-speed, 0.0], "label": can.label, "tau_nom": dist / speed,
-                    "bottle_xy": list(S2_BOTTLE), "offset": y0 - b[1],
-                    "static": [block([0.0, b[1] + 0.08], (0.02, 0.16, 0.03))]}
+            return rolled({"p": [x0, y0], "v": [-speed, 0.0], "label": can.label, "tau_nom": dist / speed,
+                           "bottle_xy": list(S2_BOTTLE), "offset": y0 - b[1],
+                           "static": [block([0.0, b[1] + 0.08], (0.02, 0.16, 0.03))]}, rng)
         tau = dist / speed
         v = d / np.linalg.norm(d) * speed
-        return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau, "bottle_xy": list(S2_BOTTLE)}
+        return rolled({"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau,
+                       "bottle_xy": list(S2_BOTTLE)}, rng)
     if scen in ("S5H", "S5B"):
         # the bump (12/2): can A rolls toward the robot's edge and can B lies at rest in its way, 9-12 cm from the
         # edge. Up to the contact the two variants move alike; what follows depends on the masses, which only the
@@ -95,12 +95,24 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
     if rng.uniform() < 0.5:
         x0, y0 = rng.uniform(0.24, 0.40), rng.uniform(-0.02, 0.05)
         tau = rng.uniform(4.0, 6.0)
-        return {"p": [x0, y0], "v": [0.0, -(y0 - edge_y) / tau], "label": can.label, "tau_nom": tau,
-                "static": [block([x0, edge_y + 0.10], (0.10, 0.02, 0.03))], "kind": "its path is blocked"}
+        return rolled({"p": [x0, y0], "v": [0.0, -(y0 - edge_y) / tau], "label": can.label, "tau_nom": tau,
+                       "static": [block([x0, edge_y + 0.10], (0.10, 0.02, 0.03))], "kind": "its path is blocked"},
+                      rng, decel=(0.008, 0.02))
     x0, y0 = rng.uniform(0.24, 0.40), rng.uniform(-0.02, 0.05)
     tau = rng.uniform(1.5, 3.5)
     return {"p": [x0, y0], "v": [0.0, -(y0 - edge_y) / tau], "label": "plush toy", "tau_nom": tau,
             "harmless_fall": True, "kind": "harmless thing falls"}
+
+
+def rolled(L: dict, rng, decel=(0.008, 0.2)) -> dict:
+    """How a can is set going by hand and how it then slows, as recorded on the robot on 12/2 (an empty drinks
+    can, five pushes): it is driven from rest up to its speed 'v' over 0.3-0.7 s and let go, and from then on it
+    loses 0.008-0.2 m/s every second - the same can rolled 58 cm after one push and stopped within 15 cm after
+    another. So some launches of every scenario come to rest on the table by themselves: which, is found by running
+    each one out with nobody acting (the runner's 'harmful'). The can is empty: 14 g."""
+    L.update(push_s=float(rng.uniform(0.3, 0.7)), mass=0.014,
+             decel=float(np.exp(rng.uniform(np.log(decel[0]), np.log(decel[1])))))
+    return L
 
 
 def block(p, half) -> dict:

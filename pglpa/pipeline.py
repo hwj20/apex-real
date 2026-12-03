@@ -33,6 +33,9 @@ class StepResult:
     stage2_record: dict | None = None
 
 
+CALM = 3            # looks in a row without harm before a hand under way is called back (about half a second)
+
+
 class PGLPA:
     def __init__(self, robot: skills.RobotPose, method: str = "pglpa_full", n_samples: int = stage1.N_SAMPLES,
                  use_llm_weights: bool = True, reflex: bool = True, graph_trigger: bool = True,
@@ -44,6 +47,27 @@ class PGLPA:
         self.stage1_s = skills.STAGE1_S               # s: Stage I with candidates, a running mean of its own runs
         self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
         self.calls = {"sim": 0, "llm": 0}
+        self.hazard = None                            # the body the last screening found in danger
+        self.calm = 0                                 # looks in a row, with an action under way, that found no harm
+
+    def still_harmful(self, belief: SceneBelief) -> bool | None:
+        """With an action under way: is the harm it went out for still coming? False only once CALM looks in a row
+        have found none - calling a hand back is itself a decision, and one look is one frame's velocity (12/2 sim:
+        a single frame with the can's speed read at 0.03 instead of 0.12 m/s called back hands that would have been
+        in place a second before the can). None: the body the action went out for is not in this belief - not
+        seeing it is no news about it."""
+        if self.hazard is not None and all(o.id != self.hazard for o in belief.objects):
+            return None
+        sub = graph.risk_graph(belief, self.weights, trained=self.trained_graph)
+        harm = False
+        if sub.triggered:
+            # can harm be ruled out? asked with the least deceleration the observation allows: to start out, a
+            # suspicion is enough; to turn back, it takes proof that the thing stops by itself
+            scr = stage1.screen(belief, sub, self.weights, None, n=self.n, least_decel=True)
+            self.calls["sim"] += 1
+            harm = scr.p_null >= stage1.ETA
+        self.calm = 0 if harm else self.calm + 1
+        return self.calm < CALM
 
     def step(self, belief: SceneBelief) -> StepResult:
         T = StageTimer()
@@ -58,6 +82,7 @@ class PGLPA:
             scr = stage1.screen(belief, sub, self.weights, self.robot, n=self.n,
                                 lag=skills.FRAME_AGE + self.stage1_s)
         self.calls["sim"] += 1 + len(scr.candidates)
+        self.hazard = scr.hazard or self.hazard
         if scr.candidates:                            # the planner's own time, as it runs here (it is part of the lag)
             self.stage1_s = 0.5 * self.stage1_s + 0.5 * scr.seconds
         if scr.p_null < stage1.ETA:

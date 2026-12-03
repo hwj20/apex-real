@@ -17,12 +17,12 @@ import numpy as np
 
 from .. import api, llm, skills
 from ..perception.apriltag import CVFilter
-from ..perception.gaussian import Q_ACC
+from ..perception.gaussian import Q_ACC, decel_of_track
 from ..sim import rollout
 from ..types import CollisionProxy, ObjectBelief, SceneBelief
 
-DT_PERCEPT = 0.1          # s between depth frames (the head's measured ~10 Hz)
-FRAME_AGE = 0.25          # s from exposure to the belief (M1, 11/29)
+DT_PERCEPT = 0.16         # s between the frames the loop works on (12/2 on the robot: 6.1 Hz with nothing else to do)
+FRAME_AGE = 0.18          # s from exposure to the belief (12/2 on the robot: frame 0.14 + perception 0.04)
 S2_BOTTLE = (0.22, -0.16)  # W: where S2 stands the bottle, 14 cm in from the edge (12/1: at 5 cm the can's path ran
                            # along the edge and every method guarded the fall instead of the knock)
 POS_NOISE = 0.006         # m, the Gaussian tracker's position jitter (12/1 push 4)
@@ -112,12 +112,18 @@ class World:
         self.d = mujoco.MjData(self.m)
         mujoco.mj_setConst(self.m, mujoco.MjData(self.m))
         j = self.m.joint(self.m.body("g1").jntadr[0])
-        self.d.qvel[j.dofadr[0]:j.dofadr[0] + 3] = v
         w = np.array([-v[1], v[0], 0.0]) / r
-        self.d.qvel[j.dofadr[0] + 3:j.dofadr[0] + 6] = R.T @ ((w @ R[:, 2]) * R[:, 2])
+        qv = np.r_[v, R.T @ ((w @ R[:, 2]) * R[:, 2])]             # rolling at the launch's speed
+        self.push = (float(L.get("push_s", 0.0)), int(j.dofadr[0]), qv)   # reached over push_s from rest, or at once
+        if not self.push[0]:
+            self.d.qvel[j.dofadr[0]:j.dofadr[0] + 6] = qv
         mujoco.mj_forward(self.m, self.d)
-        self.active, self.t_act = None, None
+        self.active, self.t_act, self.t_back, self.g_hand, self.robot_touched = None, None, None, None, False
+        self.t_cancel = None
         self.g_can, self.g_bottle = (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("g_g1", "g_g0"))
+        if "decel" in L:                                          # this launch's own rolling resistance
+            self.m.geom_friction[self.g_can, 2] = L["decel"] * r / rollout.DECEL_PER_ROLL
+        self.harmless_fall = bool(L.get("harmless_fall"))
         self.touched = False
         self.support, self.gone = support, set()
 
@@ -126,8 +132,10 @@ class World:
 
     def outcome(self) -> dict:
         low = {k: k in self.gone for k in self.moving}
-        return {"fell": low["g1"], "touched": self.touched, "touched_bottle": self.touched,
-                "fell_other": any(v for k, v in low.items() if k not in ("g1", "g0"))}
+        other = any(v for k, v in low.items() if k not in ("g1", "g0"))
+        return {"fell": low["g1"], "touched": self.touched, "touched_bottle": self.touched, "fell_other": other,
+                "robot_touched": self.robot_touched,          # the robot's hand met the launched object
+                "harm": bool(self.touched or other or (low["g1"] and not self.harmless_fall))}
 
     def run_out(self, t_max: float = 30.0) -> float:
         """Let the scene run until it is over - the bottle has been touched, something has left the table, or
@@ -142,19 +150,40 @@ class World:
                 break
         return float(self.d.time)
 
-    def act(self, action, robot):
-        self.active, self.t_act = skills.body_for(robot, action), self.d.time
+    def act(self, action, robot, at: float | None = None):
+        """The action starts at time `at` (default: now)."""
+        self.active, self.t_act = skills.body_for(robot, action), self.d.time if at is None else at
+        self.g_hand = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{self.active.name}")
+
+    def cancel(self, at: float | None = None):
+        """From time `at` (default: now) the hand goes back the way it came, as fast, and is then out of the scene."""
+        if self.active is None or self.t_back is not None or self.t_cancel is not None:
+            return
+        self.t_cancel = self.d.time if at is None else at
 
     def step_to(self, t):
         while self.d.time < t:
-            if self.active is not None:
+            if self.d.time < self.push[0]:                # the hand that sets the can going: from rest up to its
+                f = self.d.time / self.push[0]            # speed, rolling as it goes (not drawn, not felt by others)
+                self.d.qvel[self.push[1]:self.push[1] + 6] = f * self.push[2]
+            if self.t_cancel is not None and self.t_back is None and self.d.time >= self.t_cancel:
+                self.t_back = max(self.t_cancel - self.t_act, 0.0)       # how far along its path it had come
+            if self.active is not None and self.d.time >= self.t_act:
                 mid = self.m.body(self.active.name).mocapid[0]
-                self.d.mocap_pos[mid] = self.active.path(self.d.time - self.t_act)
-                self.d.mocap_quat[mid] = self.active.quat
+                tau = self.d.time - self.t_act
+                if self.t_back is not None:
+                    tau = 2 * self.t_back - tau               # retracing its path
+                if self.t_back is not None and tau <= 0:      # back where it started: out of the scene
+                    self.d.mocap_pos[mid], self.active = rollout.PARK, None
+                else:
+                    self.d.mocap_pos[mid] = self.active.path(tau)
+                    self.d.mocap_quat[mid] = self.active.quat
             mujoco.mj_step(self.m, self.d)
             for c in self.d.contact[:self.d.ncon]:
                 if {c.geom1, c.geom2} == {self.g_can, self.g_bottle}:
                     self.touched = True
+                elif self.g_hand is not None and {c.geom1, c.geom2} == {self.g_can, self.g_hand}:
+                    self.robot_touched = True
             for k in self.moving:                      # past the table's outline: nothing holds it up any more
                 if k not in self.gone and not self.support.contains(self.d.body(k).xpos[:2])[0]:
                     self.gone.add(k)                   # (the table top is a plane in the model: sim/rollout.py)
@@ -248,6 +277,7 @@ class SimBackend:
         self.meas, self.views = [], []                 # (t, id, p, R) noisy sightings; (t, bgr) head frames
         self.t, self.busy_until = 0.0, 0.0
         self.per, self.buf, self.harmful = None, [], L.get("harmful")
+        self.fed, self.latest = -np.inf, None          # the last frame given to perception, and what it answered
         for i in range(5, 0, -1):                      # the resting scene, seen for half a second before the launch
             for k in self.world.ids:                   # (as live: the object is pushed from rest, so the tracker
                 p, R = self.world.pose(k)              # starts out believing it still; 12/2)
@@ -324,8 +354,10 @@ class SimBackend:
             cov[3:6, 3:6] = np.eye(3) * np.radians(3) ** 2; cov[9:, 9:] = np.eye(3) * 0.5 ** 2
             T = np.eye(4); T[:3, :3] = f.R; T[:3, 3] = x[:3]
             label, o = self.things[k]
+            seen = [(tm, pm) for (tm, kk, pm, _) in self.meas if kk == k and tm <= t_obs]
             objs.append(ObjectBelief(k, label, T, np.r_[x[3:], 0, 0, 0], cov, o.geom, o.mass_range,
-                                     o.friction_range, protected=(k == "g0")))
+                                     o.friction_range, protected=(k == "g0"),
+                                     decel=decel_of_track(seen, POS_NOISE)))
         b = SceneBelief(stamp=t_obs, objects=objs, supports=[self.support])
         V = self.views
         now_view = V[-1][1] if V else head_view(self.world, self.cam)
@@ -333,14 +365,18 @@ class SimBackend:
                        earlier=lambda: (V[-4][1]["bgr"], V[-1][0] - V[-4][0]) if len(V) > 3 else None)
 
     def _observe_gaussian(self):
+        """Perception runs on every frame, whether or not the method is busy with an earlier one (12/2: when it
+        stopped while the method thought, the first belief after a decision had a velocity from before the gap
+        and a position from after it, and the look back at an action under way read 'no harm' from that)."""
         self.buf = (self.buf + [self._frame(self.t)])[-8:]
-        if self.t < self.busy_until:
+        for f in self.buf:                             # every frame that is a frame age old by now, in order
+            if self.fed < f["t"] <= self.t - FRAME_AGE + 1e-9:
+                self.latest = (self.per.update(f), f)
+                self.fed = f["t"]
+        if self.t < self.busy_until or self.latest is None:
             return None
-        old = [f for f in self.buf if f["t"] <= self.t - FRAME_AGE + 1e-9]
-        if not old:
-            return None
-        f, B = old[-1], list(self.buf)                 # the newest frame that is a frame age old
-        b = self.per.update(f)
+        b, f = self.latest
+        B = list(self.buf)
         for o in b.objects:
             o.protected = o.id == "g0"
         return api.Obs(b, f["T_WC"], f["K"], image=lambda: B[-1]["bgr"],
@@ -350,8 +386,13 @@ class SimBackend:
         self.busy_until = self.t + seconds
 
     def act(self, action, method=None) -> None:
-        self.world.step_to(self.busy_until)            # the world moved on while the method computed
-        self.world.act(action, self.robot)
+        # the command leaves when the method has finished computing; until then the world runs on, frame by frame
+        # (12/2: jumping the world ahead to that moment here made the frames in between show one frozen scene,
+        # and the tracker read the can as stopped)
+        self.world.act(action, self.robot, at=self.busy_until)
+
+    def cancel(self) -> None:
+        self.world.cancel(at=self.busy_until)
 
     def finish(self, scenario: str, acted) -> dict:
         self.world.step_to(self.seconds + 0.5)

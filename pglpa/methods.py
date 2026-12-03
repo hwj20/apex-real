@@ -57,6 +57,11 @@ class Method:
     def weights(self):
         return self.pipe.weights if self.pipe is not None else None
 
+    def recheck(self, obs):
+        """With an action under way: is the harm it went out for still coming? None = this method does not look
+        again (it has no prediction to look with)."""
+        return self.pipe.still_harmful(obs.belief) if self.pipe is not None else None
+
     def step(self, obs) -> pipeline.StepResult:
         n = self.name
         if n == "none":                          # the robot never steps in: what happens by itself

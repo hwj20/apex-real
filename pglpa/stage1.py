@@ -100,18 +100,23 @@ def describe(a, body, R, belief, weights, hazard, tau, lag) -> OutcomeDescriptor
 
 
 def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, robot: skills.RobotPose | None,
-           n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0, lag: float = skills.T_LAG) -> Screen:
+           n: int = N_SAMPLES, horizon: float = graph.HORIZON, seed: int = 0, lag: float = skills.T_LAG,
+           least_decel: bool = False) -> Screen:
     """lag: s from the belief's stamp to the command (the frame's age + this decision's own time; skills.T_LAG)."""
     import time
     t0 = time.time()
     dyn = [b for b in sub.bodies if any(o.id == b for o in belief.objects)]
-    R0 = rollout.run(belief, dyn, n=n, horizon=horizon, seed=seed)
+    R0 = rollout.run(belief, dyn, n=n, horizon=horizon, seed=seed, least_decel=least_decel)
     p_null, tau, hazard = _p_and_tau(R0, weights, belief)
     cands, H, p_w = [], horizon, p_null
     if p_null >= ETA and robot is not None and hazard is not None:
         # the hazard body's mean do-nothing track, cut where it leaves the table
         mover = mover_of(R0, weights, belief, hazard)
-        track = R0.tracks[mover].mean(axis=0)
+        # ... in the futures in which harm happens: those are the ones an action is for (12/2: with futures in
+        # which the can stops by itself mixed in, the mean track was short and slow, and the hand was put where
+        # the cans that roll on had long passed)
+        bad = [i for i, ev in enumerate(R0.events) if harm_events(ev, weights, belief)]
+        track = R0.tracks[mover][bad].mean(axis=0)
         obj = belief.by_id(mover)
         # only the hopeless are dropped here: an action still on its way when, in the LATEST harmful future, the
         # body is already past the action's own point (frac of the way to the event). Whether one that arrives late in some futures (or sweeps the path on its way) helps is the

@@ -31,7 +31,7 @@ def main():
     ap.add_argument("--scenarios", default="S1L,S2")
     ap.add_argument("--methods", default="pglpa,llm_state")
     ap.add_argument("--model", type=Path, default=Path.home() / "pglpa_trials" / "scene_model_1201")
-    ap.add_argument("--robot", type=Path, default=Path.home() / "pglpa_trials" / "robot_pose_1201.json")
+    ap.add_argument("--robot", type=Path, default=Path.home() / "pglpa_trials" / "robot_pose_1202.json")
     ap.add_argument("--out", type=Path, default=Path.home() / "pglpa_trials" / "simG")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--perception", choices=("state", "gaussian"), default="state",
@@ -49,7 +49,7 @@ def main():
             w = SimBackend(L, model, robot, cam, support, np.random.default_rng(0)).world
             L["t_end"] = min(w.run_out(), T_TRIAL)
             out = w.outcome()
-            L["harmful"] = bool(out["touched"] or out["fell_other"] or (out["fell"] and not L.get("harmless_fall")))
+            L["harmful"] = bool(out["harm"])
         for name in a.methods.split(","):
             m = methods.make(name)
             for i, L in enumerate(Ls):             # every method meets the same launches

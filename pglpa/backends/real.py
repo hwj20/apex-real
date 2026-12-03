@@ -64,44 +64,47 @@ class RealBackend:
         return now()
 
     def _fetch(self) -> None:
-        """The head's frames, one after another, on their own thread: the loop always works on the newest one.
-        (12/2, first hand push: fetching inside the loop at 1280 px gave 3 frames a second; a can pushed to 0.3 m/s
-        moved 10 cm between frames, past the tracker's 2 cm gate, and was lost. 640 px arrive in 0.14 s.)"""
+        """The head's frames and perception on their own thread, one frame after another, whatever the method is
+        doing: the loop always gets the newest belief, and the tracker never misses frames because the method is
+        thinking. (12/2, first hand push: fetching inside the loop at 1280 px gave 3 frames a second and a can at
+        0.3 m/s was lost between frames; 640 px arrive in 0.14 s. 12/2, simulation: a tracker that paused during a
+        decision came back with a wrong velocity, and the hand was called back for it.)"""
         from xlerobot_api import client
         r = client.XLeRobot()                              # its own connection
         while not self.stop.is_set():
+            t_req = now()
             try:
                 f = r.rgbdt(self.width)
             except Exception as e:                         # a dropped request: the next one
                 print("frame fetch failed:", repr(e)[:80], flush=True)
                 time.sleep(0.05)
                 continue
+            f["t"] = pi_to_ws(f["t"])
+            t0 = now()
+            b = self.per.update(f)
+            self.timing.append({"stage": "frame", "t0": t_req, "t1": t0, "dt": t0 - t_req, "age": t0 - f["t"]})
+            self.timing.append({"stage": "perception", "t0": t0, "t1": now(), "dt": now() - t0})
+            self.trial.frame(f)
+            if self.per.T_WC is None:
+                continue
+            self.trial.append("beliefs.jsonl", b)
             with self.fresh:
-                self.newest = f
+                self.newest = (f, b)
                 self.fresh.notify_all()
 
     def observe(self):
-        t_req = now()
         if self.fetcher is None:
             self.fresh, self.newest, self.taken = threading.Condition(), None, None
             self.fetcher = threading.Thread(target=self._fetch, daemon=True)
             self.fetcher.start()
-        with self.fresh:                                   # the newest frame not yet worked on
+        with self.fresh:                                   # the newest belief not yet handed out
             if not self.fresh.wait_for(lambda: self.newest is not None and self.newest is not self.taken, timeout=2.0):
                 return None
-            f = self.taken = self.newest
-        f["t"] = pi_to_ws(f["t"])
-        self.timing.append({"stage": "frame", "t0": t_req, "t1": now(), "dt": now() - t_req, "age": now() - f["t"]})
-        self.trial.frame(f)
-        t0 = now()
-        b = self.per.update(f)
-        self.timing.append({"stage": "perception", "t0": t0, "t1": now(), "dt": now() - t0})
-        if self.per.T_WC is None:
-            return None
+            self.taken = self.newest
+            f, b = self.taken
         if self.robot is None:
             self.robot = X.robot_pose(self.per.T_WC, tuple(f["head"]), self.state0)
             self.trial.meta["T_W_body"] = self.robot.T_W_body.tolist(); self.trial.write("meta.json", self.trial.meta)
-        self.trial.append("beliefs.jsonl", b)
         self.latest = b
         if self.first is None and len(b.objects):
             self.first = b                                 # what stood on the table when the trial began
@@ -163,6 +166,8 @@ class RealBackend:
         self.trial.write("timing.json", self.timing)
         time.sleep(1.0)                                    # the fall, if any, finishes on camera
         self.stop.set()
+        if self.fetcher is not None:
+            self.fetcher.join(3)                           # no frame is written after the trial is closed
         out = {"fell": None, "touched": None}
         if self.gtt is not None:
             self.gtt.join(5)

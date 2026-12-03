@@ -239,6 +239,35 @@ def _gaussians(P: np.ndarray, C: np.ndarray, views: np.ndarray, n_views: int):
 
 
 # ---------------------------------------------------------------- the model
+def decel_of_track(track, r_pos: float = 0.004) -> tuple:
+    """(mean, std) of how fast a body is slowing along its path, m/s^2, from its sightings [(t, position)] of the
+    last DECEL_WINDOW s: a parabola fitted to the distance along the path. (nan, inf) until it has moved enough.
+    Only the stretch since it was fastest counts: before that something was driving it (a hand, a stick), and how
+    it then slows by itself cannot be read off that part (12/2 sim: fitted across the end of the push, the estimate
+    swung from -0.16 through +0.05 to the true 0.025 over a second, and rollouts on the +0.05 called hands back)."""
+    if not track:
+        return (float("nan"), float("inf"))
+    h = [(t, p) for t, p in track if track[-1][0] - t <= DECEL_WINDOW]
+    if len(h) >= 4:                                   # speeds between sightings, each smoothed with its neighbours
+        t_ = np.array([t for t, _ in h]); P_ = np.array([np.asarray(p)[:2] for _, p in h])
+        v = np.linalg.norm(np.diff(P_, axis=0), axis=1) / np.maximum(np.diff(t_), 1e-3)
+        v = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+        h = h[int(np.argmax(v)):]
+    if len(h) < 5:
+        return (float("nan"), float("inf"))
+    T = np.array([t for t, _ in h]) - h[-1][0]
+    P = np.array([np.asarray(p)[:2] for _, p in h])
+    d = P[-1] - P[0]
+    if np.linalg.norm(d) < 0.03 or T[-1] - T[0] < 0.5:
+        return (float("nan"), float("inf"))
+    s_ = (P - P[0]) @ (d / np.linalg.norm(d))
+    X = np.c_[np.ones(len(T)), T, T ** 2]
+    c = np.linalg.lstsq(X, s_, rcond=None)[0]
+    var = max(float(np.mean((X @ c - s_) ** 2)), r_pos ** 2)
+    cov = var * np.linalg.inv(X.T @ X)
+    return (float(-2 * c[2]), float(2 * np.sqrt(cov[2, 2])))
+
+
 class SceneModel:
     def __init__(self, objects: list[GaussianObject]):
         self.objects = {o.id: o for o in objects}
@@ -621,22 +650,7 @@ class GaussianPerception:
                     return
 
     def decel(self, k) -> tuple:
-        """(mean, std) of how fast object k is slowing along its path, m/s^2, from its sightings of the last
-        DECEL_WINDOW s: a parabola fitted to the distance along the path. (nan, inf) until it has moved enough."""
-        h = [(t, p) for t, p in self.track.get(k, []) if self.track[k][-1][0] - t <= DECEL_WINDOW]
-        if len(h) < 5:
-            return (float("nan"), float("inf"))
-        T = np.array([t for t, _ in h]) - h[-1][0]
-        P = np.array([p[:2] for _, p in h])
-        d = P[-1] - P[0]
-        if np.linalg.norm(d) < 0.03 or T[-1] - T[0] < 0.5:
-            return (float("nan"), float("inf"))
-        s_ = (P - P[0]) @ (d / np.linalg.norm(d))
-        X = np.c_[np.ones(len(T)), T, T ** 2]
-        c, res, *_ = np.linalg.lstsq(X, s_, rcond=None)
-        var = max(float(np.mean((X @ c - s_) ** 2)), 0.004 ** 2)
-        cov = var * np.linalg.inv(X.T @ X)
-        return (float(-2 * c[2]), float(2 * np.sqrt(cov[2, 2])))
+        return decel_of_track(self.track.get(k, []))
 
     def belief(self, t: float) -> SceneBelief:
         objs = []

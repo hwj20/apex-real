@@ -93,12 +93,15 @@ DECEL_RANGE = (0.003, 0.3)     # m/s^2, log-uniform: from 'rolls across the tabl
 DECEL_PER_ROLL = 0.6 * 9.81    # a = DECEL_PER_ROLL * c / r for a rolling cylinder or ball in this model (measured)
 
 
-def sample_decel(decel: tuple, rng, nominal: bool = False) -> float:
+def sample_decel(decel: tuple, rng, nominal: bool = False, least: bool = False) -> float:
     """One deceleration for one future: the prior range weighted by how well each value agrees with the observed
-    (mean, std)."""
+    (mean, std). least: the least the observation allows instead (two standard deviations below its mean; the
+    range's lower end while nothing is observed) - for asking whether harm can be ruled out, not how likely it is."""
     lo, hi = DECEL_RANGE
     mean, std = decel
     seen = np.isfinite(mean) and np.isfinite(std)
+    if least:
+        return float(np.clip(mean - 2 * std, lo, hi)) if seen else lo
     if nominal:
         return float(np.clip(mean, lo, hi)) if seen else float(np.sqrt(lo * hi))
     a = np.exp(rng.uniform(np.log(lo), np.log(hi), 64))
@@ -176,7 +179,8 @@ def _sample_rot(R: np.ndarray, sig: np.ndarray, rng) -> np.ndarray:
 
 
 def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3.0, robot: list[RobotBody] = (),
-        seed: int = 0, nominal: bool = False, variants: list[list[RobotBody]] | None = None):
+        seed: int = 0, nominal: bool = False, variants: list[list[RobotBody]] | None = None,
+        least_decel: bool = False):
     """N sampled rollouts for `horizon` s. nominal=True: every sample at the belief's mean (a check / a test).
     variants: several robot motions (each a list of RobotBody, [] = do nothing), every one rolled out on the same N
     belief samples, all in one batched call -> a list of Rollouts, one per variant. Without it: robot is the one
@@ -213,7 +217,7 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             m.geom_friction[gid[k], 0] = mu
             rolls = o.geom.kind == "sphere" or (o.geom.kind == "cylinder" and abs(o.T_WO[2, 2]) < 0.5)
             if rolls:                                     # this future's rolling resistance (see DECEL_RANGE)
-                m.geom_friction[gid[k], 2] = sample_decel(o.decel, rng, nominal) * o.geom.size[0] / DECEL_PER_ROLL
+                m.geom_friction[gid[k], 2] = sample_decel(o.decel, rng, nominal, least_decel) * o.geom.size[0] / DECEL_PER_ROLL
         # the solver's inverse weights are computed at compile time from the compiled masses: without this a 20 g
         # block kept the contact of its 125 g default-density self and slid 4x too far, bouncing (11/27)
         mujoco.mj_setConst(m, scratch)
