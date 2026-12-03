@@ -135,6 +135,7 @@ class World:
         other = any(v for k, v in low.items() if k not in ("g1", "g0"))
         return {"fell": low["g1"], "touched": self.touched, "touched_bottle": self.touched, "fell_other": other,
                 "robot_touched": self.robot_touched,          # the robot's hand met the launched object
+                "unstable": int(sum(w.number for w in self.d.warning)),   # the physics blew up and was reset: void
                 "harm": bool(self.touched or other or (low["g1"] and not self.harmless_fall))}
 
     def run_out(self, t_max: float = 30.0) -> float:

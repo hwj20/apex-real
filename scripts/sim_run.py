@@ -17,6 +17,7 @@ import numpy as np
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pglpa import api, llm, methods, scenarios, scene_config                    # noqa: E402
+from pglpa.sim import rollout                                             # noqa: E402
 from pglpa.backends.sim import SimBackend, load_robot                      # noqa: E402
 from pglpa.perception.gaussian import SceneModel                           # noqa: E402
 from pglpa.types import SupportSurface                                     # noqa: E402
@@ -62,7 +63,8 @@ def main():
                 log.write(json.dumps(r) + "\n"); log.flush()
                 table.setdefault((scen, name), []).append(r["success"])
                 print(scen, name, i, "acted" if r["acted"] else "-", (r["acted"] or {}).get("path", ""),
-                      r["outcome"], "OK" if r["success"] else "FAIL", flush=True)
+                      r["outcome"], "OK" if r["success"] else "FAIL", f"[unstable rollouts so far: {rollout.UNSTABLE}]",
+                      flush=True)
     print("\n| scenario | method | success |")
     for (s, m), v in table.items():
         print(f"| {s} | {m} | {sum(v)}/{len(v)} |")

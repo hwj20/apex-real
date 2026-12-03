@@ -27,6 +27,7 @@ TABLE_H = 0.75             # m, table top above the floor
 CONTACT_EPS = 0.006        # m: surfaces this close count as touching
 GAP_CUTOFF = 0.05          # m: the gap sensors report nothing wider
 N_THREADS = max(1, (os.cpu_count() or 2) - 2)
+UNSTABLE = 0              # rollouts in which the physics blew up (MuJoCo's warnings), counted over the process
 
 
 @dataclass
@@ -294,6 +295,8 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
     V = len(variants)
     datas = [mujoco.MjData(base) for _ in range(min(N_THREADS, n * V))]
     state, gaps = mjrollout.rollout(models * V, datas, np.array(states * V), ctrl, control_spec=cspec, nstep=nstep)
+    global UNSTABLE
+    UNSTABLE += int(sum(w.number for dd in datas for w in dd.warning))
     pairs = gap_pairs(belief, dynamic, list(allbodies.values()))
     out = []
     for k, v in enumerate(variants):
