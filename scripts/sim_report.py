@@ -50,6 +50,8 @@ for d in sys.argv[1:]:
             (a, n), (b, k) = tot[ref][0], tot[m][0]
             (a2, n2), (b2, k2) = tot[ref][1], tot[m][1]
             print(f"  {ref} vs {m}: harm prevented p={fisher(a, n - a, b, k - b):.2g}; left undisturbed p={fisher(a2, n2 - a2, b2, k2 - b2):.2g}")
+    bad = [(r["method"], r["scenario"]) for r in R if r["outcome"].get("unstable")]
+    print(f"  trials in which the simulated world's physics blew up: {len(bad)}" + (f" {bad}" if bad else ""))
     for m in methods:
         t = [r["acted"]["t"] for (mm, s), rs in C.items() if mm == m for r in rs if r["acted"]]
         if t:
