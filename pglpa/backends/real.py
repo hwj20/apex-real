@@ -44,7 +44,7 @@ class RealBackend:
         self.trial = Trial(None, object=obj, arm=arm, backend=perception, setup=scene_config.describe(), **meta)
         self.state0 = self.r.state()
         self.timing, self.frames, self.latest, self.seen = [], [], None, None
-        self.ex, self.method, self.fetcher, self.first = None, None, None, None
+        self.ex, self.method, self.fetcher, self.first, self.called_back = None, None, None, None, False
         self.stop, self.stats, self.gtt = threading.Event(), {}, None
         if gt_cam is not None:
             self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats, scene_config.TABLE),
@@ -136,20 +136,15 @@ class RealBackend:
             print(res.decision.path, res.decision.reason, flush=True)
 
     def _still_harmful(self):
-        """On a new belief since the last call: does the do-nothing future still harm? None = no new tick yet."""
-        b = self.latest
-        if b is None or b is self.seen:
-            return None
-        self.seen = b
-        w = self.method.weights if self.method is not None and self.method.weights is not None else graph.Weights()
-        sub = graph.risk_graph(b, w)
-        dyn = [x for x in sub.bodies if any(o.id == x for o in b.objects)]
-        if not dyn:
-            return False
-        R = rollout.run(b, dyn, n=8, horizon=graph.HORIZON)
-        p, _, _ = stage1._p_and_tau(R, w, b)
-        self.trial.append("exec.jsonl", {"t": now(), "recheck_p_null": p})
-        return p >= stage1.ETA
+        """The executor's question while the arm moves: has the hand been called back? Whether the harm is still
+        coming is decided in one place for every backend - api.run_trial asks the method on each new belief
+        (PGLPA.still_harmful: the least deceleration the track allows, CALM looks in a row) and calls cancel()."""
+        return False if self.called_back else None
+
+    def cancel(self) -> None:
+        self.called_back = True
+        self.trial.append("exec.jsonl", {"t": now(), "cmd": "called back"})
+        print("CALLED BACK: the harm is no longer coming", flush=True)
 
     def act(self, action, method=None) -> None:
         self.method = method

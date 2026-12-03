@@ -81,16 +81,31 @@ def _geom_xml(o: ObjectBelief, name: str) -> str:
 PARK = (0.0, 0.0, 50.0)     # where a variant's unused robot bodies wait, far from everything
 
 
-# Rolling resistance (MuJoCo's third friction, a length): 12/1, a can pushed on the lab table kept ~0.1 m/s over 0.17 m
-# for 2 s (deceleration < 0.02 m/s^2, so under 6e-5 m at r 3 cm). The 2e-4 used before stopped the same can in 8 cm
-# in every rollout, and a slow can heading off the edge read as harmless (harm in 12-25 % of futures).
-ROLL = 3e-5
-# A rolling body's deceleration is not known beforehand: the same can rolled on at 0.008 m/s^2 after a clean push and
-# stopped at 0.13-0.2 after a shove (12/2). So it is a quantity of the belief (ObjectBelief.decel, estimated from the
-# track) and every sampled future draws its own value: from this range when nothing has been observed, narrowed by
-# the observation as it comes in. The value is then turned into the body's rolling friction.
+# Rolling resistance. A rolling body's deceleration is not known beforehand: the same can rolled on at 0.008 m/s^2
+# after a clean push and stopped at 0.13-0.2 after a shove (12/2). So it is a quantity of the belief
+# (ObjectBelief.decel, estimated from the track) and every sampled future draws its own value: from this range when
+# nothing has been observed, narrowed by the observation as it comes in.
+# Each free roll in the 12/2 recordings fits ONE constant deceleration to 2-8 mm, so that is what a rolling body gets
+# here: a dry friction torque on its roll axis (set_decel), which slows it at exactly the given rate until it stands.
+# (Until 12/2 night the value was turned into MuJoCo's rolling friction of the contact, a soft constraint: a can set
+# to 0.012 m/s^2 lost 0.008 at first and 0.004 later and crept on for a minute, 3.0 m instead of 1.7; the futures
+# and the simulated world shared the error.) The contact's own rolling friction is left negligible.
+ROLL = 1e-6
 DECEL_RANGE = (0.003, 0.3)     # m/s^2, log-uniform: from 'rolls across the table' to 'stops within a hand's width'
-DECEL_PER_ROLL = 0.6 * 9.81    # a = DECEL_PER_ROLL * c / r for a rolling cylinder or ball in this model (measured)
+
+
+def rolls(o: ObjectBelief) -> bool:
+    return o.geom.kind == "sphere" or (o.geom.kind == "cylinder" and abs(o.T_WO[2, 2]) < 0.5)
+
+
+def set_decel(m, body: int, o: ObjectBelief, a: float):
+    """Give the rolling body `body` of model m the constant deceleration a (m/s^2): the torque on its roll axis that
+    does it, tau = a (I + m r^2) / r, as the joint's dry friction (a cylinder: its own axis, body z; a ball: all
+    three). Call after the body's mass has been set."""
+    r, dof = o.geom.size[0], m.jnt_dofadr[m.body_jntadr[body]]
+    axes = (3, 4, 5) if o.geom.kind == "sphere" else (5,)
+    for k in axes:
+        m.dof_frictionloss[dof + k] = a * (m.body_inertia[body][k - 3] + m.body_mass[body] * r * r) / r
 
 
 def sample_decel(decel: tuple, rng, nominal: bool = False, least: bool = False) -> float:
@@ -155,10 +170,10 @@ def gap_pairs(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
     every can passing 4.5-7.3 cm beside the bottle read as a miss while it clipped the bottle)."""
     out = []
     for o in belief.objects:
+        out += [(o.id, r.name) for r in robot]          # the robot's body against everything, standing things too
         if o.id not in dynamic:
             continue
         out += [(o.id, o2.id) for o2 in belief.objects if o2.id != o.id and not (o2.id in dynamic and o2.id < o.id)]
-        out += [(o.id, r.name) for r in robot]
     return out
 
 
@@ -215,9 +230,8 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             m.body_inertia[bid[k]] *= mass / max(m.body_mass[bid[k]], 1e-9)
             m.body_mass[bid[k]] = mass
             m.geom_friction[gid[k], 0] = mu
-            rolls = o.geom.kind == "sphere" or (o.geom.kind == "cylinder" and abs(o.T_WO[2, 2]) < 0.5)
-            if rolls:                                     # this future's rolling resistance (see DECEL_RANGE)
-                m.geom_friction[gid[k], 2] = sample_decel(o.decel, rng, nominal, least_decel) * o.geom.size[0] / DECEL_PER_ROLL
+            if rolls(o):                                  # this future's rolling resistance (see DECEL_RANGE)
+                set_decel(m, bid[k], o, sample_decel(o.decel, rng, nominal, least_decel))
         # the solver's inverse weights are computed at compile time from the compiled masses: without this a 20 g
         # block kept the contact of its 125 g default-density self and slid 4x too far, bouncing (11/27)
         mujoco.mj_setConst(m, scratch)
@@ -314,6 +328,9 @@ def _events(belief, bodies, tracks, gaps, i, times) -> list[Event]:
         if hit.any():
             j = int(np.argmax(hit))
             if times[j] >= min(gone.get(k, np.inf), gone.get(k2, np.inf)):
+                continue
+            if k not in bodies:                             # the robot's body met a thing that stands still
+                ev.append(Event("contact", k, k2, float(times[j]), tuple(belief.by_id(k).p), 0.0))
                 continue
             v2 = V[k2][j] if k2 in bodies else 0.0          # a resting object or the robot's body: the object's own speed
             ev.append(Event("contact", k, k2, float(times[j]), tuple(tracks[k][i][j]),

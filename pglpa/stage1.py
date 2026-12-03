@@ -23,7 +23,9 @@ from .types import Action, OutcomeDescriptor, SceneBelief
 ETA = 0.3            # p_null below this: no hazard
 TAU_Q = 0.2          # tau = this quantile of the harm times (early: conservative)
 W_HARM = 0.5
-V_HARM = 0.10        # m/s
+V_HARM = 0.01        # m/s: any moving touch. (Until 12/2 night 0.10, "a knock"; but a trial is scored by whether
+                     # the bottle was touched at all - on the robot that is what can be seen - and with cans that
+                     # slow down as real ones do, many arrive below 0.10: harm by the score, harmless to the method.)
 N_SAMPLES = 8         # 12/1 sim sweep on 100 launches x 5 scenarios: N = 1 / 4 / 8 / 16 -> 441 / 433 / 470 / 438 of 500
                       # (Stage I 0.09 / 0.13 / 0.26 / 0.42 s: at these deadlines 16 samples cost more time than they give)
 
@@ -40,7 +42,9 @@ class Screen:
     p_null_w: float = np.nan                     # do-nothing harm within that window (what a candidate must beat)
 
 
-def harm_events(events, weights: graph.Weights, belief: SceneBelief) -> list:
+def harm_events(events, weights: graph.Weights, belief: SceneBelief, mover: str | None = None) -> list:
+    """mover (with a robot body in the rollout): the one object the robot's body may touch - it is there to stop
+    it. Its touching anything else is harm done by the robot itself."""
     out = []
     objs = {o.id: o for o in belief.objects}
     for e in events:
@@ -49,13 +53,26 @@ def harm_events(events, weights: graph.Weights, belief: SceneBelief) -> list:
         elif e.kind == "contact" and e.b in objs and e.speed > V_HARM:
             if max(weights(objs[e.a], objs[e.b]), weights(objs[e.b], objs[e.a])) >= W_HARM:
                 out.append(e)
+        elif e.kind == "contact" and e.b not in objs and mover is not None and e.a != mover:
+            out.append(e)
     return out
 
 
-def _p_and_tau(R: rollout.Rollouts, weights, belief):
+def half_width(o, d) -> float:
+    """The body's half extent across the direction d (2,) of its motion, in the table plane: a lying can's half
+    length when it rolls, its radius when it stands."""
+    g = o.geom
+    if g.kind != "cylinder":
+        return g.radius_xy()
+    n = np.array([-d[1], d[0], 0.0]) / (np.linalg.norm(d) + 1e-9)
+    c = abs(float(o.T_WO[:3, 2] @ n))
+    return float(c * g.size[1] + np.sqrt(max(0.0, 1.0 - c * c)) * g.size[0])
+
+
+def _p_and_tau(R: rollout.Rollouts, weights, belief, mover: str | None = None):
     times, who = [], []
     for ev in R.events:
-        h = harm_events(ev, weights, belief)
+        h = harm_events(ev, weights, belief, mover)
         if h:
             first = min(h, key=lambda e: e.t)
             times.append(first.t)
@@ -82,7 +99,7 @@ def mover_of(R: rollout.Rollouts, weights, belief, hazard: str) -> str:
 
 def describe(a, body, R, belief, weights, hazard, tau, lag) -> OutcomeDescriptor:
     """Eq. 4 for one candidate from its rollouts."""
-    p, _, _ = _p_and_tau(R, weights, belief)
+    p, _, _ = _p_and_tau(R, weights, belief, mover=hazard)
     side, clear = [], np.inf
     Q = np.array([body.path(t) for t in R.times])
     for ev in R.events:
@@ -129,7 +146,9 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         # out of reach (12/1 sim: 'no reachable action' for the first 0.5-1.5 s of S1, then too late; the same
         # can was stopped by Reactive-TTC, which aims at the crossing itself)
         t_mid = float(np.median(t_harm)) if t_harm else tau
-        acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy())
+        d = (track[min(len(track) - 1, 100)] - track[0])[:2]
+        acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy(),
+                                             half_width=half_width(obj, d), lead=lag, late=late)
                 if a.params.get("frac", 1.0) * late - (lag + skills.T_PLAN + a.t_exec) > 0]
         bodies = [skills.body_for(robot, a, lag) for a in acts]
         # the candidates are rolled out over the whole horizon, as doing nothing is: an action is judged by all it

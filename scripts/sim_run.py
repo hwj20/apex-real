@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pglpa import api, methods, scenarios, scene_config                    # noqa: E402
+from pglpa import api, llm, methods, scenarios, scene_config                    # noqa: E402
 from pglpa.backends.sim import SimBackend, load_robot                      # noqa: E402
 from pglpa.perception.gaussian import SceneModel                           # noqa: E402
 from pglpa.types import SupportSurface                                     # noqa: E402
@@ -52,6 +52,8 @@ def main():
             L["harmful"] = bool(out["harm"])
         for name in a.methods.split(","):
             m = methods.make(name)
+            if name != "none" and name != "reactive_ttc":
+                llm.warm()                         # a process's first request is slow (the robot does the same)
             for i, L in enumerate(Ls):             # every method meets the same launches
                 be = SimBackend(L, model, robot, cam, support, np.random.default_rng(1000 + i + 7919 * a.seed),
                                 images=m.needs_images, perception=a.perception)

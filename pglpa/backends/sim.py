@@ -122,7 +122,7 @@ class World:
         self.t_cancel = None
         self.g_can, self.g_bottle = (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("g_g1", "g_g0"))
         if "decel" in L:                                          # this launch's own rolling resistance
-            self.m.geom_friction[self.g_can, 2] = L["decel"] * r / rollout.DECEL_PER_ROLL
+            rollout.set_decel(self.m, self.m.body("g1").id, objs[0], L["decel"])
         self.harmless_fall = bool(L.get("harmless_fall"))
         self.touched = False
         self.support, self.gone = support, set()
@@ -182,6 +182,8 @@ class World:
             for c in self.d.contact[:self.d.ncon]:
                 if {c.geom1, c.geom2} == {self.g_can, self.g_bottle}:
                     self.touched = True
+                if self.g_hand is not None and {c.geom1, c.geom2} == {self.g_hand, self.g_bottle}:
+                    self.touched = True                    # the robot's own arm knocking the bottle is harm as well
                 elif self.g_hand is not None and {c.geom1, c.geom2} == {self.g_can, self.g_hand}:
                     self.robot_touched = True
             for k in self.moving:                      # past the table's outline: nothing holds it up any more

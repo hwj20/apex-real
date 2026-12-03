@@ -34,6 +34,7 @@ T_PLAN = 0.15                          # s: perception-to-command overhead befor
 # barriers planned 0.55 s too early landed behind the can). Measured in M1: frame age 0.25 s, Stage I <= 0.45 s.
 FRAME_AGE = 0.18                       # s, measured on the robot 12/2 (frame 0.14 + perception 0.04)
 STAGE1_S = 0.45
+LLM_S = 0.4                            # s: the language model's answer (12/2: 0.3 s on the robot after a warm-up, 0.3-0.6 in the runs)
 T_LAG = FRAME_AGE + STAGE1_S
 PUSH_SPEED = 0.3                       # m/s along the push direction
 PUSH_TIME = 0.35                       # s of pushing
@@ -171,43 +172,94 @@ def body_for(robot: RobotPose, action: Action, lag: float = 0.0) -> RobotBody:
     return {"BLOCK": block_body, "PUSH": push_body}[action.skill](robot, action, lag)
 
 
+_TARGETS: dict = {}
+
+
+def block_targets(robot: RobotPose, arm: str) -> np.ndarray:
+    """Every point (M, 3) in W where this arm can lay its forearm on the table from where the robot stands: a grid
+    around the shoulder, kept where the arm's own kinematics has a solution (feasible). Worked out once per pose."""
+    key = (arm, tuple(np.round(robot.T_W_body, 3).ravel()))
+    if key not in _TARGETS:
+        sh, fwd = robot.shoulders_W[arm], np.arctan2(robot.T_W_body[1, 0], robot.T_W_body[0, 0])
+        pts = [np.array([sh[0] + r * np.cos(fwd + az), sh[1] + r * np.sin(fwd + az), BLOCK_Z])
+               for r in np.arange(0.16, REACH + 1e-6, 0.02) for az in np.radians(np.arange(-100, 101, 6))]
+        ok = [q for q in pts if feasible(robot, Action("BLOCK", {"point": q.tolist()}, 0.0, arm))]
+        _TARGETS[key] = np.array(ok).reshape(-1, 3)
+    return _TARGETS[key]
+
+
+def _blocks(robot: RobotPose, arm: str, P: np.ndarray, T: np.ndarray, half_width: float) -> list[tuple]:
+    """The arm's block targets whose bar lies across the path P (K, 2; times T): for each station of the path (4 cm
+    steps) the target crossing it most squarely -> [(time the body gets there, target point)], along the path.
+    A bar counts as across the path when the path's centre line passes within 0.6 of the body's half width of it:
+    the body cannot get by without meeting it; whether meeting it there stops the body is the rollouts' call."""
+    tg = block_targets(robot, arm)
+    if not len(tg) or len(P) < 2:
+        return []
+    u = tg[:, :2] - robot.shoulders_W[arm][:2]
+    u /= np.linalg.norm(u, axis=1, keepdims=True) + 1e-9
+    a = tg[:, :2] - u * (2 * BARRIER_HALF[0] - BARRIER_TIP)            # the bar's near end; its tip is a + ab
+    ab = u * 2 * BARRIER_HALF[0]
+    rel = P[None, :, :] - a[:, None, :]                                # (M, K, 2)
+    s = np.clip((rel @ u[:, :, None])[..., 0] / (2 * BARRIER_HALF[0]), 0.0, 1.0)     # where along the bar
+    d = np.linalg.norm(rel - s[..., None] * ab[:, None, :], axis=2)    # path point to bar
+    k = d.argmin(axis=1)
+    m = np.arange(len(tg))
+    ok = (d[m, k] < 0.6 * half_width) & (k > 0)
+    arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+    best = {}
+    for i in np.where(ok)[0]:
+        b = int(arc[k[i]] / 0.04)
+        off = abs(s[i, k[i]] - 0.5) + d[i, k[i]]                       # squarely: mid-bar on the centre line
+        if b not in best or off < best[b][0]:
+            best[b] = (off, float(T[k[i]]), tg[i])
+    return [(t, q) for _, (_, t, q) in sorted(best.items())]
+
+
 def candidates(robot: RobotPose, hazard_track: np.ndarray, times: np.ndarray, tau: float, radius: float,
-               arms=("left", "right"), base: bool = True) -> list[Action]:
+               arms=("left", "right"), base: bool = True, half_width: float | None = None,
+               lead: float = 0.0, late: float | None = None) -> list[Action]:
     """The coarse grid of Stage I. hazard_track: the endangered body's nominal do-nothing positions (T, 3) over
-    `times`. BLOCK: a barrier on the path at 50/70/90 % of the way to the event. PUSH: contact at 30/50 % of the
-    way, pushing sideways (either side) or back against its motion. Only reachable points; t_exec from the arm."""
+    `times`, tau: when the event happens on it.
+    BLOCK: from everything the arm can do (block_targets), the bars that lie across the path before the event;
+    per arm up to three - the first the hand can be at in time, the last before the event, and one between.
+    half_width: the body's half extent across its motion. lead: s from the track's clock zero to the arm's start
+    (the belief's age, the decision, the command), late: when the event happens in the slowest future that has it -
+    only a bar the hand cannot reach even then is dropped here. Where no bar of an arm is in time from where the
+    robot stands, the nearest sideways base move that gives one.
+    (Until 12/2 night: four points on the path's centre line, at 60/80/95/100 % of the way. Most fell outside what
+    the arm can do - a level forearm needs the point within 32 cm of the shoulder - and 'no reachable action' was
+    read for seconds while the can rolled through places the arm could have barred; a can whose centre line ran
+    3 cm beyond reach was never barred, though the bar's tip covers it.)
+    PUSH: contact at 30/50 % of the way, pushing sideways (either side) or back against its motion."""
     out = []
+    half_width = radius if half_width is None else half_width
+    late = tau if late is None else late
+    k_ev = int(np.searchsorted(times, tau))
+    step = max(1, int(round(0.04 / max(times[1] - times[0], 1e-6))))
+    P, T = hazard_track[:max(k_ev, 2):step, :2], times[:max(k_ev, 2):step]
     for arm in arms:
-        # barriers on the path at 60 / 80 / 95 % of the way to the event, and at the event's own place (where it
-        # leaves the table or meets the other body), pulled back by the hand's half width and the body's radius
-        k_ev = int(np.searchsorted(times, tau))
-        pts = []
-        for frac in (0.6, 0.8, 0.95):
-            k = int(np.searchsorted(times, frac * tau))
-            if k < len(times):
-                pts.append((frac, hazard_track[k].copy()))
-        if 0 < k_ev < len(times):
-            d = hazard_track[k_ev] - hazard_track[max(0, k_ev - 5)]
-            d = d / (np.linalg.norm(d) + 1e-9)
-            pts.append((1.0, hazard_track[k_ev] - d * (PADDLE_HALF[0] + radius)))
-        for frac, p in pts:
-            k = min(int(np.searchsorted(times, frac * tau)), len(times) - 2)
+        def in_time(rob, dy):
+            got = []
+            for t, q in _blocks(rob, arm, P, T, half_width):
+                te = exec_time(robot, arm, q, dy)
+                if t * late / max(tau, 1e-6) - (lead + T_PLAN + te) > 0:
+                    got.append((t, q, te))
+            return got
+        got, dy = in_time(robot, 0.0), 0.0
+        if not got and base:
+            for dy in sorted(BASE_SHIFTS, key=abs):
+                got = in_time(shifted(robot, dy), dy)
+                if got:
+                    break
+        pick = [got[i] for i in sorted({0, len(got) // 2, len(got) - 1})] if got else []
+        for t, q, te in pick:
+            k = min(int(np.searchsorted(times, t)), len(times) - 2)
             v = hazard_track[k + 1] - hazard_track[max(0, k - 5)]
-            yaw = float(np.arctan2(v[1], v[0]))                # the motion's heading (for the record)
-            p[2] = max(p[2], BLOCK_Z)
-            if reachable(robot, arm, p):
-                out.append(Action("BLOCK", {"point": p.tolist(), "frac": frac, "yaw": yaw}, t_move(robot, arm, p),
-                                  arm))
-                if not feasible(robot, out[-1]):
-                    out.pop()
-            elif base:                                     # S4: the nearest sideways base move that brings it in
-                for dy in sorted(BASE_SHIFTS, key=abs):
-                    if reachable(shifted(robot, dy), arm, p):
-                        a = Action("BLOCK", {"point": p.tolist(), "frac": frac, "yaw": yaw, "base_dy": dy},
-                                   exec_time(robot, arm, p, dy), arm)
-                        if feasible(robot, a):
-                            out.append(a)
-                            break
+            par = {"point": q.tolist(), "frac": t / max(tau, 1e-6), "yaw": float(np.arctan2(v[1], v[0]))}
+            if dy:
+                par["base_dy"] = dy
+            out.append(Action("BLOCK", par, te, arm))
         for frac in (0.3, 0.5):
             k = int(np.searchsorted(times, frac * tau))
             if k + 1 >= len(times):

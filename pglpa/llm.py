@@ -58,7 +58,11 @@ def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float =
                       timeout=timeout)
     r.raise_for_status()
     raw = r.json()["choices"][0]["message"]["content"]
-    return json.loads(raw), raw, time.perf_counter() - t
+    try:
+        return json.loads(raw), raw, time.perf_counter() - t
+    except json.JSONDecodeError as e:                     # the caller may still find its answer in the text
+        e.raw = raw
+        raise
 
 
 # ---------------------------------------------------------------- cached judgments
@@ -197,9 +201,11 @@ def decision_schema(belief: SceneBelief, hazard: str | None) -> dict:
     return sch
 
 
-CHOICE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["intervene", "reason", "candidate"],
-                 "properties": {"intervene": {"type": "boolean"}, "reason": {"type": "string", "maxLength": 200},
-                                "candidate": {"type": "integer"}}}
+# the decision first and the reason last: a reason that runs into the token limit (3 of 1334 answers on 12/2, each
+# 1.5 s and 'unreadable') then costs the reason, not the decision
+CHOICE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["intervene", "candidate", "reason"],
+                 "properties": {"intervene": {"type": "boolean"}, "candidate": {"type": "integer"},
+                                "reason": {"type": "string", "maxLength": 200}}}
 
 
 def warm() -> float:
@@ -225,11 +231,15 @@ def arbitrate(belief: SceneBelief, sub, screen, constraints: bool = False) -> tu
         prompt += "."
     try:
         ans, raw, dt = chat_json(prompt, decision_schema(belief, screen.hazard) if constraints else CHOICE_SCHEMA,
-                                 max_tokens=300 if constraints else 200)
-    except ValueError as e:                              # a reply that is not the asked-for JSON (now and then the
-        return (Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),   # model runs
-                {"prompt": prompt, "error": str(e)[:200], "model": MODEL})       # into whitespace): no decision
-                                                                                 # this time, the next tick asks again
+                                 max_tokens=300 if constraints else 120)
+    except ValueError as e:                              # a reply cut off before its end: the decision stands at
+        import re                                        # its beginning; without one, the next tick asks again
+        raw = getattr(e, "raw", "")
+        m = re.search(r'"intervene"\s*:\s*(true|false)\s*,\s*"candidate"\s*:\s*(-?\d+)', raw)
+        if m is None:
+            return (Decision(False, f"unreadable reply ({type(e).__name__})", None, path="dismiss_llm"),
+                    {"prompt": prompt, "error": str(e)[:200], "raw": raw[:300], "model": MODEL})
+        ans, dt = {"intervene": m.group(1) == "true", "candidate": int(m.group(2)), "reason": "(reply cut off)"}, float("nan")
     k = int(ans.get("candidate", -1))
     ok = 0 <= k < len(screen.candidates)
     cons = [Predicate(c["kind"], {kk: v for kk, v in c.items() if kk != "kind"}) for c in ans.get("constraints", [])]

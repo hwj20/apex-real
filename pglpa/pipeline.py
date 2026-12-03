@@ -45,6 +45,7 @@ class PGLPA:
         self.robot, self.method, self.n, self.reflex, self.trigger = robot, method, n_samples, reflex, graph_trigger
         self.trained_graph = trained_graph            # the graph's physics from the trained network (graphnet)
         self.stage1_s = skills.STAGE1_S               # s: Stage I with candidates, a running mean of its own runs
+        self.llm_s = skills.LLM_S                     # s: the language model's answer, a running mean likewise
         self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
         self.calls = {"sim": 0, "llm": 0}
         self.hazard = None                            # the body the last screening found in danger
@@ -69,7 +70,8 @@ class PGLPA:
         self.calm = 0 if harm else self.calm + 1
         return self.calm < CALM
 
-    def step(self, belief: SceneBelief) -> StepResult:
+    def step(self, belief: SceneBelief, age: float = skills.FRAME_AGE) -> StepResult:
+        """age: how old the belief is as it is handed over (s since the image's exposure)."""
         T = StageTimer()
         with T("graph"):
             sub = graph.risk_graph(belief, self.weights, trained=self.trained_graph)
@@ -79,8 +81,12 @@ class PGLPA:
             return StepResult(Decision(False, "graph: nothing risky", None, path="dismiss_graph"), None, sub,
                               timing=T.records)
         with T("stage1"):
+            # the hand starts only when all of this is over: the belief's age now, this screening and the language
+            # model's answer. (Until 12/2 night the answer's own 0.3-0.6 s and the wait for the frame were left
+            # out: every hand was planned to arrive that much earlier than it could, and those planned to be just
+            # in time were still moving when the can met them and batted it away.)
             scr = stage1.screen(belief, sub, self.weights, self.robot, n=self.n,
-                                lag=skills.FRAME_AGE + self.stage1_s)
+                                lag=age + self.stage1_s + self.llm_s)
         self.calls["sim"] += 1 + len(scr.candidates)
         self.hazard = scr.hazard or self.hazard
         if scr.candidates:                            # the planner's own time, as it runs here (it is part of the lag)
@@ -111,6 +117,7 @@ class PGLPA:
             else:
                 d, rec = llm.arbitrate(belief, sub, scr, constraints=self.method == "pglpa_full")
         self.calls["llm"] += 1
+        self.llm_s = 0.5 * self.llm_s + 0.5 * (T.records[-1]["t1"] - T.records[-1]["t0"])
         action = scr.candidates[d.candidate_idx][0] if d.intervene else None
         rec2 = None
         if action is not None and self.method == "pglpa_full":
@@ -137,5 +144,6 @@ def reactive_ttc(belief: SceneBelief, robot: skills.RobotPose, ttc_threshold: fl
     for arm in ("left", "right"):
         if skills.reachable(robot, arm, p):
             a = Action("BLOCK", {"point": p.tolist(), "yaw": yaw, "frac": 1.0}, skills.t_move(robot, arm, p), arm)
-            return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
+            if skills.feasible(robot, a):              # the arm's own kinematics, as for every other method
+                return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
     return StepResult(Decision(False, "ttc: out of reach", None, path="dismiss_graph"), None, sub, timing=T.records)

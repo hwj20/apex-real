@@ -45,9 +45,8 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         # 12/1: from 35-50 cm in 1.5-2.5 s every method was too late (sees the motion ~0.5-1 s, the arm needs ~1.2 s):
         # the can starts 45-55 cm off at a knock's speed (V_HARM 0.1 m/s and up), arriving in ~2-3.5 s
         # S2L, the long run (12/2): the paper's method asks the language model every time, and perception, rollouts,
-        # the answer and the arm together take about 3 s. A slower can is no answer: below V_HARM (0.10 m/s) a touch
-        # is not a knock, and the rollouts rightly call it harmless. So the can comes from farther, 58-64 cm, still
-        # at a knock's speed: 3.4-4.6 s to the bottle
+        # the answer and the arm together take about 3 s. So the can comes from farther, 58-64 cm. (Harm is any
+        # touch of the bottle, stage1.V_HARM; with the rolling resistance of rolled() many cans stop short of it.)
         far = rng.uniform(0.45, 0.55)
         far = rng.uniform(0.58, 0.64) if scen in ("S2L", "S2X") else far
         x0, y0 = b[0] + far, b[1] + rng.uniform(-0.03, 0.03)

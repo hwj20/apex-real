@@ -41,6 +41,7 @@ class Obs:
     K: np.ndarray                      # its intrinsics
     image: Callable[[], np.ndarray] | None = None     # the head's colour image (bgr), fetched only if asked
     earlier: Callable[[], tuple[np.ndarray, float] | None] | None = None   # (an image ~0.3 s before, that gap in s)
+    age: float = 0.18                  # s: how old the belief is as it is handed to the method (run_trial fills it)
 
 
 def success(scenario: str, outcome: dict, acted, harmful: bool | None = None) -> bool | None:
@@ -83,6 +84,7 @@ def run_trial(be, method, scenario: str, until: float, on_step=None) -> dict:
                     be.cancel()
                     called_back = round(be.now(), 2)
             continue
+        obs.age = be.now() - obs.belief.stamp
         w0 = time.perf_counter()
         res = method.step(obs)
         compute = time.perf_counter() - w0

@@ -39,6 +39,7 @@ class Method:
             raise ValueError(f"unknown method {name}: one of {NAMES}")
         self.name, self.robot, self.pipe = name, None, None
         self.stage1_s = skills.STAGE1_S          # the planner's estimate of its own time, kept from trial to trial
+        self.llm_s = skills.LLM_S
         self.needs_images = name.startswith("vlm")
 
     def begin(self, robot: skills.RobotPose) -> "Method":
@@ -46,7 +47,10 @@ class Method:
         self.robot = robot
         if self.name in PIPE:
             self.pipe = pipeline.PGLPA(robot, **PIPE[self.name])
-            self.pipe.stage1_s = self.stage1_s
+            self.pipe.stage1_s, self.pipe.llm_s = self.stage1_s, self.llm_s
+            for dy in (0.0, *skills.BASE_SHIFTS):        # what each arm can bar from here and from every base
+                for arm in ("left", "right"):            # shift: worked out before the trial, not during a decision
+                    skills.block_targets(skills.shifted(robot, dy), arm)
         return self
 
     @property
@@ -79,8 +83,8 @@ class Method:
                                                                  path="dismiss_graph"), None)
                 prev = {"bgr": e[0], "dt": e[1]}
             return baselines.vlm_direct({"bgr": obs.image(), "K": obs.K}, obs.T_WC, self.robot, obs.belief, prev=prev)
-        res = self.pipe.step(obs.belief)
-        self.stage1_s = self.pipe.stage1_s
+        res = self.pipe.step(obs.belief, age=obs.age)
+        self.stage1_s, self.llm_s = self.pipe.stage1_s, self.pipe.llm_s
         return res
 
 
