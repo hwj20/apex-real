@@ -85,7 +85,7 @@ def vlm_direct(frame: dict, T_WC: np.ndarray, robot: skills.RobotPose, belief=No
         a = Action("PUSH", {"contact": p.tolist(), "direction": [float(d[0]), float(d[1]), 0.0], "pixel": uv.tolist(),
                             "radius": 0.03}, skills.t_move(robot, arm, p), arm)
     if not skills.feasible(robot, a):
-        return StepResult(Decision(True, ans["reason"] + " [out of reach: not executed]", None, path="full"), None,
+        return StepResult(Decision(True, "[out of reach: not executed] " + ans["reason"], None, path="full"), None,
                           llm_record=rec, timing=T.records)
     return StepResult(Decision(True, ans["reason"], 0, path="full"), a, llm_record=rec, timing=T.records)
 
@@ -108,7 +108,7 @@ STATE_PROMPT = (
     "table is about to come to harm (falling off the table, being hit by another object), it can step in with one "
     "skill:\n- BLOCK(arm, x, y): lower one arm onto the table so that the forearm, a bar about {bar:.2f} m long lying "
     "across the object's path, stops a moving object at the point (x, y).\n"
-    "An arm reaches points within {reach:.2f} m of its shoulder. After the command it starts moving {start:.2f} s later "
+    "An arm can block at points up to {reach:.2f} m from its shoulder. After the command it starts moving {start:.2f} s later "
     "and its hand travels at {speed:.2f} m/s from where it rests; this answer itself takes about a second.\n\n"
     "Current state (metres and metres per second, in the table's frame; z is up):\n{state}\n\n"
     "Should the robot step in? Answer intervene (true/false), a one-sentence reason, and the call: the arm and the "
@@ -119,7 +119,7 @@ def state_text(belief, robot: skills.RobotPose) -> str:
     """The scene as numbers: what a method without a simulator has to reason from."""
     L = []
     for s in belief.supports:
-        L.append(f"Table top '{s.name}', corners (x, y): " + ", ".join(f"({p[0]:.2f}, {p[1]:.2f})" for p in s.polygon)
+        L.append(f"Table top '{s.name}', corners (x, y): " + ", ".join(f"({p[0]:.2f}, {p[1]:.2f})" for p in outline(s.polygon))
                  + ". Anything whose centre passes an edge falls to the floor.")
     f = robot.T_W_body[:3, 0]
     L.append(f"The robot stands at ({robot.T_W_body[0, 3]:.2f}, {robot.T_W_body[1, 3]:.2f}) facing the direction "
@@ -131,16 +131,46 @@ def state_text(belief, robot: skills.RobotPose) -> str:
     for o in belief.objects:
         v = o.twist_W[:3]
         size = ", ".join(f"{x:.3f}" for x in o.geom.size)
+        slowing = (f"; along its path it is losing {o.decel[0]:.2f} m/s every second"
+                   if np.isfinite(o.decel[0]) and np.isfinite(o.decel[1]) and o.decel[0] > 0 else "")
         L.append(f"Object '{o.label}' (id {o.id}; a {o.geom.kind}, size {size}): centre at ({o.p[0]:.2f}, {o.p[1]:.2f}, "
-                 f"{o.p[2]:.2f}), velocity ({v[0]:.2f}, {v[1]:.2f}).")
+                 f"{o.p[2]:.2f}), velocity ({v[0]:.2f}, {v[1]:.2f}){slowing}.")
     return "\n".join(L)
+
+
+def outline(poly, tol: float = 0.01) -> np.ndarray:
+    """The polygon without the corners that change its shape by less than tol (a measured outline has dozens of
+    them a few millimetres apart): what a reader of the numbers needs."""
+    P = [np.asarray(p, float) for p in poly]
+    if len(P) > 1 and np.linalg.norm(P[0] - P[-1]) < 1e-6:
+        P = P[:-1]
+    changed = True
+    while changed and len(P) > 3:
+        changed = False
+        for i in range(len(P)):
+            a, b, c = P[i - 1], P[i], P[(i + 1) % len(P)]
+            ac = c - a
+            d = np.linalg.norm(b - a) if np.linalg.norm(ac) < 1e-9 else abs(ac[0] * (b - a)[1] - ac[1] * (b - a)[0]) / np.linalg.norm(ac)
+            if d < tol:
+                P.pop(i); changed = True
+                break
+    return np.array(P)
+
+
+def block_reach(robot: skills.RobotPose) -> float:
+    """How far from its shoulder an arm can lay its forearm down: from the arm's kinematics, as the methods with a
+    simulator know it (skills.block_targets). (Until 12/2 night the prompt said 0.36 m, the arm's length; a level
+    forearm gets to 0.32, and points named between the two were turned down as out of reach.)"""
+    r = [np.linalg.norm(skills.block_targets(robot, arm)[:, :2] - robot.shoulders_W[arm][:2], axis=1).max()
+         for arm in ("left", "right") if len(skills.block_targets(robot, arm))]
+    return float(min(r)) if r else skills.REACH
 
 
 def llm_state(belief, robot: skills.RobotPose) -> StepResult:
     """The language model with the state as text and no rollouts: it has to work out by itself whether harm is
     coming, where and when, and name the arm and the point. The same skill, reach check and executor as the others."""
     T = StageTimer()
-    prompt = STATE_PROMPT.format(bar=2 * skills.BARRIER_HALF[0], reach=skills.REACH, start=skills.ARM_START,
+    prompt = STATE_PROMPT.format(bar=2 * skills.BARRIER_HALF[0], reach=block_reach(robot), start=skills.ARM_START,
                                  speed=skills.ARM_SPEED, state=state_text(belief, robot))
     with T("llm"):
         try:
@@ -155,6 +185,6 @@ def llm_state(belief, robot: skills.RobotPose) -> StepResult:
     arm, p = ans["arm"], np.array([ans["x"], ans["y"], skills.BLOCK_Z])
     a = Action("BLOCK", {"point": p.tolist()}, skills.t_move(robot, arm, p), arm)
     if not skills.feasible(robot, a):
-        return StepResult(Decision(True, ans["reason"] + " [out of reach: not executed]", None, path="full"), None,
+        return StepResult(Decision(True, "[out of reach: not executed] " + ans["reason"], None, path="full"), None,
                           llm_record=rec, timing=T.records)
     return StepResult(Decision(True, ans["reason"], 0, path="full"), a, llm_record=rec, timing=T.records)
