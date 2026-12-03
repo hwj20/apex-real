@@ -30,7 +30,8 @@ PIPE = {  # name -> PGLPA(...) arguments
     "n16": dict(method="pglpa_full", n_samples=16),
 }
 # reactive_ttc20 / reactive_ttc25: the same rule with a threshold of 2.0 / 2.5 s (its sensitivity to the one number)
-OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc", "reactive_ttc20", "reactive_ttc25", "none")
+OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc", "reactive_ttc20", "reactive_ttc25",
+         "reactive_ttc_base", "reactive_ttc20_base", "none")
 NAMES = tuple(PIPE) + OTHER
 
 
@@ -72,7 +73,9 @@ class Method:
         if n == "none":                          # the robot never steps in: what happens by itself
             return pipeline.StepResult(pipeline.Decision(False, "never acts", None, path="dismiss_graph"), None)
         if n.startswith("reactive_ttc"):
-            return pipeline.reactive_ttc(obs.belief, self.robot, float(n[12:]) / 10 if n[12:] else 1.5)
+            num = n[12:].replace("_base", "")
+            return pipeline.reactive_ttc(obs.belief, self.robot, float(num) / 10 if num else 1.5,
+                                         base=n.endswith("_base"))
         if n == "llm_state":
             return baselines.llm_state(obs.belief, self.robot)
         if n.startswith("vlm"):

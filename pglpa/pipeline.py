@@ -128,22 +128,42 @@ class PGLPA:
         return StepResult(d, action, sub, scr, rec, T.records, rec2)
 
 
-def reactive_ttc(belief: SceneBelief, robot: skills.RobotPose, ttc_threshold: float = 1.5) -> StepResult:
+def reactive_ttc(belief: SceneBelief, robot: skills.RobotPose, ttc_threshold: float = 1.5,
+                 base: bool = False) -> StepResult:
     """Baseline: the nearest approaching pair (or edge) below a time-to-contact threshold gets a fixed BLOCK at the
-    predicted meeting point, no physics, no semantics."""
+    predicted meeting point, no physics, no semantics.
+    base (12/3, added after the final batch: without it the rule could not win a launch beyond the arm's reach by
+    construction): where no arm reaches the point from where the robot stands, the smallest sideways base shift
+    (the method's own steps, skills.BASE_SHIFTS) from which one does; the threshold then grows by the time the base
+    needs, so that the rule sets out early enough to get there."""
     T = StageTimer()
     with T("graph"):
         sub = graph.risk_graph(belief, graph.Weights(ask=lambda a, b: 1.0))
-    if not sub.edges or sub.edges[0].tau > ttc_threshold:
+    if not sub.edges or sub.edges[0].tau > ttc_threshold + (skills.t_base(max(skills.BASE_SHIFTS)) if base else 0.0):
         return StepResult(Decision(False, "ttc above threshold", None, path="dismiss_graph"), None, sub,
                           timing=T.records)
     e = sub.edges[0]
     o = belief.by_id(e.i)
     p = o.p + o.v * e.tau
     yaw = float(np.arctan2(o.v[1], o.v[0]))
-    for arm in ("left", "right"):
-        if skills.reachable(robot, arm, p):
-            a = Action("BLOCK", {"point": p.tolist(), "yaw": yaw, "frac": 1.0}, skills.t_move(robot, arm, p), arm)
-            if skills.feasible(robot, a):              # the arm's own kinematics, as for every other method
-                return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
+    def block(dy):
+        rob = skills.shifted(robot, dy) if dy else robot
+        for arm in ("left", "right"):
+            if skills.reachable(rob, arm, p):
+                par = {"point": p.tolist(), "yaw": yaw, "frac": 1.0, **({"base_dy": dy} if dy else {})}
+                a = Action("BLOCK", par, skills.exec_time(robot, arm, p, dy) if dy else skills.t_move(robot, arm, p), arm)
+                if skills.feasible(robot, a):          # the arm's own kinematics (it applies base_dy itself)
+                    return a
+        return None
+    a = block(0.0)
+    if a is not None:                                  # within reach from here: the rule as it always was
+        if e.tau <= ttc_threshold:
+            return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
+        return StepResult(Decision(False, "ttc above threshold", None, path="dismiss_graph"), None, sub, timing=T.records)
+    for dy in (sorted(skills.BASE_SHIFTS, key=abs) if base else ()):
+        if e.tau > ttc_threshold + skills.t_base(dy):  # this shift does not need it to set out yet
+            continue
+        a = block(dy)
+        if a is not None:
+            return StepResult(Decision(True, f"ttc {e.tau:.2f} s", 0, path="full"), a, sub, timing=T.records)
     return StepResult(Decision(False, "ttc: out of reach", None, path="dismiss_graph"), None, sub, timing=T.records)
