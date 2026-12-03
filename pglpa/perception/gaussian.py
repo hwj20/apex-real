@@ -250,6 +250,7 @@ def _parabola(h, r_pos):
     return c[0], c[1], 2 * c[2], max(s2, r_pos ** 2) * np.linalg.inv(X.T @ X)
 
 
+REST_S = 0.8            # s a body has to stay within the position noise of one place to count as at rest
 FRESH = 4               # sightings the motion is fitted to while there is no stretch of free motion to fit
 
 
@@ -260,7 +261,7 @@ def motion_of_track(track, t: float | None = None, r_pos: float = 0.004):
     being sped up). None with fewer than 3 sightings.
 
     A body on the table rests, is driven (a hand, a stick) and then let go; from then on its motion is predictable:
-    - all sightings within the position noise of one place: at rest;
+    - all sightings of the last REST_S or more within the position noise of one place: at rest;
     - the stretch since it was fastest, once that is 5 sightings and 0.5 s long, is free motion: one parabola
       through it gives position, velocity and the deceleration (12/2 sim: fitted across the end of the push, the
       deceleration swung from -0.16 through +0.05 to the true 0.025 over a second);
@@ -275,7 +276,10 @@ def motion_of_track(track, t: float | None = None, r_pos: float = 0.004):
     if len(h) < 3:
         return None
     P_ = np.array([p for _, p in h])
-    if np.linalg.norm(P_ - P_.mean(0), axis=1).max() < 3 * r_pos:   # it has not left its place: at rest
+    # at rest: it has not left its place for REST_S. Rest is a statement about a stretch of time: three sightings
+    # of a body that has just started to move are also within the noise of one place (12/3 dev: read as rest,
+    # a launch was taken up one frame later, and the hand was late)
+    if h[-1][0] - h[0][0] >= REST_S and np.linalg.norm(P_ - P_.mean(0), axis=1).max() < 3 * r_pos:
         T = np.array([tt for tt, _ in h]) - h[-1][0]
         X = np.c_[np.ones(len(T)), T]
         C = r_pos ** 2 * np.linalg.inv(X.T @ X)                     # of a straight line through the sightings
