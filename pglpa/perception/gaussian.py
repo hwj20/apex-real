@@ -335,9 +335,16 @@ class SceneModel:
             P = o.mu @ o.T_rest[:3, :3].T + o.T_rest[:3, 3]
             Pc = (P - T_WC[:3, 3]) @ T_WC[:3, :3]
             uv = (Pc @ K.T)[:, :2] / Pc[:, 2:]
-            x0, y0 = np.maximum(uv.min(0) - 20, 0).astype(int)
-            x1, y1 = np.minimum(uv.max(0) + 20, frame["bgr"].shape[1::-1]).astype(int)
-            ok, jpg = cv2.imencode(".jpg", frame["bgr"][y0:y1, x0:x1])
+            pad = 0.3 * (uv.max(0) - uv.min(0)).max() + 10          # some surroundings, in proportion to its size
+            x0, y0 = np.maximum(uv.min(0) - pad, 0).astype(int)
+            x1, y1 = np.minimum(uv.max(0) + pad, frame["bgr"].shape[1::-1]).astype(int)
+            crop = frame["bgr"][y0:y1, x0:x1]
+            # a small thing is a small crop, and the model named a 50-pixel rubber duck a 'glass yellow bead'
+            # (12/2): it is shown at least 336 pixels across
+            if max(crop.shape[:2]) < 336:
+                f = 336 / max(crop.shape[:2])
+                crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+            ok, jpg = cv2.imencode(".jpg", crop)
             ans, _, _ = llm.chat_json("Name the object in this image in two or three words, and say what it is made "
                                       "of (e.g. glass, 'jar'; fabric, 'plush toy').",
                                       {"type": "object", "properties": {

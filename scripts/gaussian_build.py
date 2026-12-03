@@ -92,6 +92,14 @@ def main():
     if boxes:
         print("VLM:", [b[0] for b in boxes])
     model = SceneModel.build(frames, scene_config.TABLE, boxes=boxes, box_view=mid)
+    # things on the table, of a size the arm deals with (12/2: with the head raised the monitor at the table's far
+    # edge came in as an 'object', its fitted cylinder 2 m across)
+    lo, hi = np.asarray(scene_config.TABLE.support_W).min(0), np.asarray(scene_config.TABLE.support_W).max(0)
+    keep = {k: o for k, o in model.objects.items()
+            if max(o.geom.size) < 0.25 and (lo <= o.T_rest[:2, 3]).all() and (o.T_rest[:2, 3] <= hi).all()}
+    for k in set(model.objects) - set(keep):
+        print("dropped", k, "(not a table-top object):", np.round(model.objects[k].geom.size, 2))
+    model.objects = keep
     if boxes:
         from pglpa import llm
         for o in model.objects.values():
