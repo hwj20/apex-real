@@ -33,6 +33,10 @@ def main():
     m = methods.make(a.method)
     be = RealBackend(a.object, a.model, arm=a.arm, perception=a.perception, gt_cam=a.gt, seconds=a.seconds,
                      scenario=a.scenario, method=a.method, rep=a.rep, speed="push")
+    if a.method in methods.PIPE or a.method.startswith(("llm", "vlm")):
+        from pglpa import llm
+        llm.warm()                                 # the trial's first decision must not pay for the first request
+    be.until = be.now() + a.seconds                # the trial's clock starts now, not before the warm-up
     print("GO: launch the object", flush=True)
     r = api.run_trial(be, m.begin(be.robot), a.scenario, be.until, on_step=be.log_step)
     (Path(r["trial"]) / "result.json").write_text(json.dumps(r, indent=1))

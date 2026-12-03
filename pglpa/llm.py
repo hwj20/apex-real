@@ -202,6 +202,13 @@ CHOICE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["
                                 "candidate": {"type": "integer"}}}
 
 
+def warm() -> float:
+    """One throwaway decision, so that a trial's first real one is not the process's first request (12/2, the robot:
+    the first request of a fresh process took 1.5-2 s - the key is fetched, the connection opened, the answer's
+    grammar compiled - and the ones after it 0.3 s). -> its seconds."""
+    return chat_json("Answer with intervene false, the reason 'warm-up', candidate -1.", CHOICE_SCHEMA, max_tokens=40)[2]
+
+
 def arbitrate(belief: SceneBelief, sub, screen, constraints: bool = False) -> tuple[Decision, dict]:
     """-> (Decision, record for llm.json: prompt, raw reply, latency).
     constraints: also ask for predicates the motion must respect (only Stage II reads them). Without Stage II the
