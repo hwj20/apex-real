@@ -47,7 +47,8 @@ class RealBackend:
         self.ex, self.method, self.fetcher = None, None, None
         self.stop, self.stats, self.gtt = threading.Event(), {}, None
         if gt_cam is not None:
-            self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats), daemon=True)
+            self.gtt = threading.Thread(target=gt.record, args=(gt_cam, self.trial, self.stop, self.stats, scene_config.TABLE),
+                                        daemon=True)
             self.gtt.start(); time.sleep(1.5)              # the webcam's exposure settles
         off = sync_pi()                                    # the Pi stamps frames on its own clock (65 ms off on 11/29)
         self.trial.meta["clock_offset"] = off

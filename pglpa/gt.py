@@ -36,18 +36,55 @@ def open_cam(dev: int, exposure: int | None = EXPOSURE) -> cv2.VideoCapture:
     return cap
 
 
-def record(dev: int, trial, stop, stats: dict) -> None:
-    """The ground-truth camera's frames into trial/gt_cam, named by workstation arrival time, until stop is set."""
+WORK = (-0.12, 0.60, -0.36, 0.30)        # m in W (x0, x1, y0, y1): the stretch of table top the trials use, to just
+                                         # past the robot's edge (to see a can leave) and to the far edge
+TALL = (-0.06, 0.50, -0.36, 0.06, 0.22)  # (x0, x1, y0, y1, height): where the standing bottle and the robot's hand are
+
+
+def table_mask(img, table, cal: dict | None = None) -> np.ndarray | None:
+    """The part of the camera's image that shows the trials' stretch of table top and what stands on it, as a 0/255
+    mask; None if the corner tags are not seen. Everything else - the room, whoever sits at the table - is not the
+    experiment's business and is not kept (12/2, the user: do not record me). A hand reaching over the table shows."""
+    cal = cal or json.loads(CAL.read_text())
+    K, dist = np.array(cal["K"], float), np.array(cal["dist"], float)
+    per = AprilTagPerception({}, table, dist=dist)
+    per.update({"bgr": img, "K": K, "t": 0.0})
+    if per.T_WC is None:
+        return None
+    T_CW = np.linalg.inv(per.T_WC)
+
+    def hull(pts):
+        uv, _ = cv2.projectPoints(np.array(pts, float), cv2.Rodrigues(T_CW[:3, :3])[0], T_CW[:3, 3], K, dist)
+        return cv2.convexHull(uv.reshape(-1, 2).astype(np.int32))
+    mask = np.zeros(img.shape[:2], np.uint8)
+    x0, x1, y0, y1 = WORK
+    cv2.fillConvexPoly(mask, hull([(x0, y0, 0), (x1, y0, 0), (x1, y1, 0), (x0, y1, 0)]), 255)
+    x0, x1, y0, y1, h = TALL                               # a box: its floor and its lid
+    cv2.fillConvexPoly(mask, hull([(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (0, h)]), 255)
+    return mask
+
+
+def record(dev: int, trial, stop, stats: dict, table=None) -> None:
+    """The ground-truth camera's frames into trial/gt_cam, named by workstation arrival time, until stop is set.
+    With `table`: only the table region is kept, the rest of each frame is blacked out before it is stored, and no
+    frame is stored until the table has been found."""
     import time
     cap = open_cam(dev)
-    n, t0 = 0, time.time()
+    n, t0, mask = 0, time.time(), None
     while not stop.is_set():
         ok, img = cap.read()
-        if ok:
-            trial.gt_frame(img, time.time())
-            n += 1
+        if not ok:
+            continue
+        if table is not None:
+            if mask is None:
+                mask = table_mask(img, table)
+                if mask is None:
+                    continue
+            img = cv2.bitwise_and(img, img, mask=mask)
+        trial.gt_frame(img, time.time())
+        n += 1
     cap.release()
-    stats.update(gt_frames=n, gt_hz=n / max(1e-6, time.time() - t0))
+    stats.update(gt_frames=n, gt_hz=n / max(1e-6, time.time() - t0), gt_masked=table is not None)
 
 
 def outcome(trial_dir, label: str, model_dir, table, scenario: str = "S1") -> dict:
