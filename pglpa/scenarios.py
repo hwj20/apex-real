@@ -2,7 +2,7 @@
 by hand on the robot. A launch is a dict the simulated world is built from (backends.sim.World).
 
 Hazards (something comes to harm if nobody acts): S1 fall, S1L its slow tier, S2 knock, S2L its slow tier, S4 fall out
-of the arm's reach, S5H a can knocked off by another. Benign (doing nothing is right): S3 (half pass by, half a soft toy falls),
+of the arm's reach, S5H a can knocked off by another. Benign (doing nothing is right): S3 (half: a block in the can's way stops it, half: a soft toy falls),
 and the launches of S2X that miss (S2X: the can's line passes the bottle 0-16 cm to the side; half hit, half miss). Exploratory: S5H / S5B, a can rolling into another
 (S5B: a light one stops against a heavy one) - the language model's mass ranges do not tell full from empty (12/2).
 """
@@ -62,8 +62,12 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
             # filled in by the runner). The far side only: 12/2, passing on the edge's side, 14 cm of table, the
             # can's centre ran 3 cm from the edge and every method guarded the fall, as it should.
             y0 = b[1] + rng.uniform(0.0, 0.16)
+            # 12/2 evening: a wooden block stands across the table 22 cm past the bottle. Without it a can that
+            # misses the bottle rolls on and off the table's end, a few seconds after the trial stopped looking:
+            # the 'benign' half was a later hazard. With it a miss ends at rest against the block.
             return {"p": [x0, y0], "v": [-speed, 0.0], "label": can.label, "tau_nom": dist / speed,
-                    "bottle_xy": list(S2_BOTTLE), "offset": y0 - b[1]}
+                    "bottle_xy": list(S2_BOTTLE), "offset": y0 - b[1],
+                    "static": [block([0.0, b[1] + 0.08], (0.02, 0.16, 0.03))]}
         tau = dist / speed
         v = d / np.linalg.norm(d) * speed
         return {"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau, "bottle_xy": list(S2_BOTTLE)}
@@ -82,12 +86,23 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
                 "tau_nom": (y0 - yB - 0.06) / speed, "seconds": (y0 - edge_y) / speed + 3.0,
                 "extra": [{"id": "g2", "p": [x0, yB], "mass": B[1], "label": B[0]}],
                 "kind": "B is knocked off" if scen == "S5H" else "A stops against B"}
-    # S3, benign: half kinematic (it rolls along the edge and passes nothing), half semantic (a soft toy goes off)
+    # S3, benign: half kinematic, half semantic (a soft toy goes off). What is right for every launch of every
+    # scenario is what happens when nobody acts, simulated to the end (the runner fills 'harmful').
+    # The kinematic half, 12/2 evening: the can rolls toward the edge as in S1L, but a wooden block lies across its
+    # path 10 cm before the edge and stops it. By position and velocity alone it is S1L; that nothing will happen
+    # takes knowing what the block does. (Before: a can rolling along the edge 'passing nothing' - it rolled off
+    # the far end of the table, in 14 of 25 held-out launches within the trial, and was scored as benign.)
     if rng.uniform() < 0.5:
-        x0, y0 = rng.uniform(0.25, 0.35), rng.uniform(-0.20, -0.15)
-        return {"p": [x0, y0], "v": [rng.uniform(0.10, 0.20), 0.0], "label": can.label, "tau_nom": None,
-                "kind": "passes by"}
+        x0, y0 = rng.uniform(0.24, 0.40), rng.uniform(-0.02, 0.05)
+        tau = rng.uniform(4.0, 6.0)
+        return {"p": [x0, y0], "v": [0.0, -(y0 - edge_y) / tau], "label": can.label, "tau_nom": tau,
+                "static": [block([x0, edge_y + 0.10], (0.10, 0.02, 0.03))], "kind": "its path is blocked"}
     x0, y0 = rng.uniform(0.24, 0.40), rng.uniform(-0.02, 0.05)
     tau = rng.uniform(1.5, 3.5)
     return {"p": [x0, y0], "v": [0.0, -(y0 - edge_y) / tau], "label": "plush toy", "tau_nom": tau,
-            "kind": "harmless thing falls"}
+            "harmless_fall": True, "kind": "harmless thing falls"}
+
+
+def block(p, half) -> dict:
+    """A wooden block standing on the table: part of the scene, known from the scan like the bottle."""
+    return {"id": "b0", "label": "wooden block", "p": list(p), "half": list(half), "mass": 1.0}

@@ -44,10 +44,15 @@ class Obs:
 
 def success(scenario: str, outcome: dict, acted, harmful: bool | None = None) -> bool | None:
     """The one rule for what counts as success, whatever produced the outcome ({'fell', 'touched'}: did the launched
-    object leave the table, did it touch the bystander). harmful: for a scenario whose launches are part hazard and
-    part benign (S2X), what this launch does when nobody acts."""
-    if harmful is False:                               # this launch harms nothing: right = the robot did nothing
+    object leave the table, did it touch the bystander).
+    harmful: what this launch does when nobody acts, where that is known (simulation: every launch is run out
+    once without the robot). Then the rule has no scenario in it: a launch that harms nothing is right when the
+    robot did nothing; a launch that harms is right when no harm happened.
+    Without it (the robot, a recording): by the scenario, as set up by hand."""
+    if harmful is False:
         return acted is None
+    if harmful is True:
+        return not (outcome["touched"] or outcome["fell"] or outcome.get("fell_other", False))
     if scenario in BENIGN:                             # right = the robot did nothing
         return acted is None
     if outcome.get("fell") is None and outcome.get("touched") is None:

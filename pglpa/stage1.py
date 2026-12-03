@@ -127,11 +127,12 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy())
                 if a.params.get("frac", 1.0) * late - (lag + skills.T_PLAN + a.t_exec) > 0]
         bodies = [skills.body_for(robot, a, lag) for a in acts]
-        # the candidates' window: long enough for the slowest hand to be in place and for the median harm, and doing
-        # nothing is counted over the same window. (12/1 sim S2: with the speed barely known the early quantile tau
-        # was ~1 s while the arm needs ~2.2 s from the stamp; in a tau + 0.5 s window no hand had arrived and any
-        # action 'lowered' the harm. Up to the latest harm instead, Stage I took 1.1 s.)
-        H = min(horizon, max([t_mid] + [lag + skills.T_PLAN + a.t_exec for a in acts]) + 0.5)
+        # the candidates are rolled out over the whole horizon, as doing nothing is: an action is judged by all it
+        # causes, not only by whether the harm it was meant for is gone at the moment that harm was due. (12/2: in
+        # a window ending 0.5 s after the median harm, a hand still advancing when the can met it batted the can
+        # back at 15 cm/s, the can crossed the table and fell off the far side 5 s later, and the candidate read
+        # 'harm in 0% of futures'.)
+        H = horizon
         p_w = sum(t <= H for t in t_harm) / max(1, len(R0.events))
         Rs = rollout.run(belief, dyn, n=n, horizon=H, seed=seed, variants=[[bd] for bd in bodies]) if acts else []
         for a, body, R in zip(acts, bodies, Rs):
