@@ -157,9 +157,16 @@ def render(belief: SceneBelief, sub, screen) -> str:
     for k, (a, o) in enumerate(screen.candidates):
         dy = a.params.get("base_dy", 0.0)
         move = f" after the base shifts {abs(dy) * 100:.0f} cm to its {'left' if dy > 0 else 'right'}" if dy else ""
-        lines.append(f"[{k}] {a.skill} with the {a.arm} arm{move}: harm still in {o.p_harm * 100:.0f}% of futures, time "
-                     f"margin {o.time_margin:.2f} s, closest pass to other objects {o.min_clearance:.2f} m"
-                     + (f", side effects: {'; '.join(o.side_effects)}" if o.side_effects else ""))
+        # each number with what it means (12/3, held-out seed 4: given 'time margin -0.36 s, closest pass 0.27 m' the
+        # 8B model praised the 'tightest margin' and the 'minimal closest pass' and chose by them)
+        when = (f"the hand is in place {o.time_margin:.2f} s before the harm is due" if o.time_margin >= 0 else
+                f"the hand is in place only {-o.time_margin:.2f} s AFTER the harm is due (late)")
+        lines.append(f"[{k}] {a.skill} with the {a.arm} arm{move}: harm still in {o.p_harm * 100:.0f}% of futures; {when}; "
+                     f"it stays {o.min_clearance:.2f} m clear of the other objects"
+                     + (f"; side effects: {'; '.join(o.side_effects)}" if o.side_effects else ""))
+    if screen.candidates:
+        lines.append("(Fewer futures with harm is better; then a hand in place earlier; then more room to the other "
+                     "objects.)")
     return "\n".join(lines)
 
 

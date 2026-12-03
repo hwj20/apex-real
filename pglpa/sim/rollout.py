@@ -252,6 +252,9 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             d.qpos[jadr:jadr + 3] = o.p + dp
             d.qpos[jadr + 3:jadr + 7] = _quat(R)
             v = o.v + dv
+            if o.driven > 0:                              # something is still speeding it up: in this future the
+                sp = float(np.linalg.norm(o.v[:2]))       # drive stops somewhere between now and as long again
+                v[:2] += o.v[:2] / max(sp, 1e-6) * o.driven * (0.5 if nominal else rng.uniform(0, 1))
             d.qvel[vadr:vadr + 3] = v
             # rolling without slip: spin up x v / r (world frame). A free joint's angular velocity is in the BODY
             # frame, hence R^T (11/27: a lying jar spun about the wrong axis and veered off sideways)

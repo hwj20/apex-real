@@ -132,7 +132,8 @@ def state_text(belief, robot: skills.RobotPose) -> str:
         v = o.twist_W[:3]
         size = ", ".join(f"{x:.3f}" for x in o.geom.size)
         slowing = (f"; along its path it is losing {o.decel[0]:.2f} m/s every second"
-                   if np.isfinite(o.decel[0]) and np.isfinite(o.decel[1]) and o.decel[0] > 0 else "")
+                   if np.isfinite(o.decel[0]) and np.isfinite(o.decel[1]) and o.decel[0] > 0 else
+                   f"; it is still being sped up and may gain up to {o.driven:.2f} m/s more" if o.driven > 0 else "")
         L.append(f"Object '{o.label}' (id {o.id}; a {o.geom.kind}, size {size}): centre at ({o.p[0]:.2f}, {o.p[1]:.2f}, "
                  f"{o.p[2]:.2f}), velocity ({v[0]:.2f}, {v[1]:.2f}){slowing}.")
     return "\n".join(L)

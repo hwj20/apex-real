@@ -239,33 +239,86 @@ def _gaussians(P: np.ndarray, C: np.ndarray, views: np.ndarray, n_views: int):
 
 
 # ---------------------------------------------------------------- the model
-def decel_of_track(track, r_pos: float = 0.004) -> tuple:
-    """(mean, std) of how fast a body is slowing along its path, m/s^2, from its sightings [(t, position)] of the
-    last DECEL_WINDOW s: a parabola fitted to the distance along the path. (nan, inf) until it has moved enough.
-    Only the stretch since it was fastest counts: before that something was driving it (a hand, a stick), and how
-    it then slows by itself cannot be read off that part (12/2 sim: fitted across the end of the push, the estimate
-    swung from -0.16 through +0.05 to the true 0.025 over a second, and rollouts on the +0.05 called hands back)."""
-    if not track:
-        return (float("nan"), float("inf"))
-    h = [(t, p) for t, p in track if track[-1][0] - t <= DECEL_WINDOW]
-    if len(h) >= 4:                                   # speeds between sightings, each smoothed with its neighbours
-        t_ = np.array([t for t, _ in h]); P_ = np.array([np.asarray(p)[:2] for _, p in h])
-        v = np.linalg.norm(np.diff(P_, axis=0), axis=1) / np.maximum(np.diff(t_), 1e-3)
-        v = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3, mode="valid")
-        h = h[int(np.argmax(v)):]
-    if len(h) < 5:
-        return (float("nan"), float("inf"))
+def _parabola(h, r_pos):
+    """Sightings [(t, xy)] -> a quadratic in time per axis: (position, velocity, acceleration at the last
+    sighting, the 3x3 covariance of the coefficients (the same for x and y), residual variance)."""
     T = np.array([t for t, _ in h]) - h[-1][0]
-    P = np.array([np.asarray(p)[:2] for _, p in h])
-    d = P[-1] - P[0]
-    if np.linalg.norm(d) < 0.03 or T[-1] - T[0] < 0.5:
-        return (float("nan"), float("inf"))
-    s_ = (P - P[0]) @ (d / np.linalg.norm(d))
+    P = np.array([p for _, p in h])
     X = np.c_[np.ones(len(T)), T, T ** 2]
-    c = np.linalg.lstsq(X, s_, rcond=None)[0]
-    var = max(float(np.mean((X @ c - s_) ** 2)), r_pos ** 2)
-    cov = var * np.linalg.inv(X.T @ X)
-    return (float(-2 * c[2]), float(2 * np.sqrt(cov[2, 2])))
+    c = np.linalg.lstsq(X, P, rcond=None)[0]
+    s2 = float(((X @ c - P) ** 2).sum()) / (2 * (len(h) - 3)) if len(h) > 3 else 0.0
+    return c[0], c[1], 2 * c[2], max(s2, r_pos ** 2) * np.linalg.inv(X.T @ X)
+
+
+FRESH = 4               # sightings the motion is fitted to while there is no stretch of free motion to fit
+
+
+def motion_of_track(track, t: float | None = None, r_pos: float = 0.004):
+    """How a body is moving, from its sightings [(t, position)] -> dict: position p and velocity v (xy) at time t
+    (default: the last sighting), their 4x4 covariance (x, y, vx, vy), decel = how fast it is slowing along its
+    path (mean, std; m/s^2; (nan, inf) = not known), driven = the speed it may still gain (m/s; 0 unless it is
+    being sped up). None with fewer than 3 sightings.
+
+    A body on the table rests, is driven (a hand, a stick) and then let go; from then on its motion is predictable:
+    - all sightings within the position noise of one place: at rest;
+    - the stretch since it was fastest, once that is 5 sightings and 0.5 s long, is free motion: one parabola
+      through it gives position, velocity and the deceleration (12/2 sim: fitted across the end of the push, the
+      deceleration swung from -0.16 through +0.05 to the true 0.025 over a second);
+    - before that, a parabola through the last FRESH sightings: it follows a speed that is changing. If it shows
+      the body speeding up (by two standard deviations), something is driving it and its speed at release is not
+      known: `driven` is that acceleration times the fit's own span - the drive may stop now or go on for as long
+      again as has been seen of it, and rollouts draw from that (rollout.run).
+    12/3 (held-out seed 4): the velocity used to come from a constant-velocity filter, which lags through a push.
+    Decisions taken as the push ended started their rollouts 20-40 % below the released speed (0.14 for 0.23 m/s),
+    every candidate read 'in place in time', and the hand came 0.3-0.5 s after the can."""
+    h = [(tt, np.asarray(p, float)[:2]) for tt, p in track if track[-1][0] - tt <= DECEL_WINDOW]
+    if len(h) < 3:
+        return None
+    P_ = np.array([p for _, p in h])
+    if np.linalg.norm(P_ - P_.mean(0), axis=1).max() < 3 * r_pos:   # it has not left its place: at rest
+        T = np.array([tt for tt, _ in h]) - h[-1][0]
+        X = np.c_[np.ones(len(T)), T]
+        C = r_pos ** 2 * np.linalg.inv(X.T @ X)                     # of a straight line through the sightings
+        return dict(p=P_.mean(0), v=np.zeros(2), cov=np.kron(C, np.eye(2)), decel=(float("nan"), float("inf")),
+                    driven=0.0)
+    free = h
+    if len(h) >= 4:                                   # speeds between sightings, each smoothed with its neighbours
+        t_ = np.array([tt for tt, _ in h]); P_ = np.array([p for _, p in h])
+        u = np.linalg.norm(np.diff(P_, axis=0), axis=1) / np.maximum(np.diff(t_), 1e-3)
+        u = np.convolve(np.pad(u, 1, mode="edge"), np.ones(3) / 3, mode="valid")
+        free = h[int(np.argmax(u)):]
+    is_free = len(free) >= 5 and free[-1][0] - free[0][0] >= 0.5 and np.linalg.norm(free[-1][1] - free[0][1]) >= 0.03
+    p, v, acc, C = _parabola(free if is_free else h[-FRESH:], r_pos)
+    dt = 0.0 if t is None else max(0.0, t - h[-1][0])
+    J = np.array([[1, dt, dt ** 2 / 2], [0, 1, dt]]) @ np.diag([1, 1, 2])
+    p, v = p + v * dt + acc * dt ** 2 / 2, v + acc * dt
+    cov = np.kron(J @ C @ J.T, np.eye(2))                        # (x, y, vx, vy)
+    speed = float(np.linalg.norm(v))
+    along, sd_a = (float(acc @ v) / speed if speed > 1e-6 else 0.0), float(2 * np.sqrt(C[2, 2]))
+    out = dict(p=p, v=v, cov=cov, decel=(float("nan"), float("inf")), driven=0.0)
+    if is_free:
+        out["decel"] = (-along, sd_a)
+    elif along > 2 * sd_a:
+        out["driven"] = along * (h[-1][0] - h[-FRESH:][0][0])
+    return out
+
+
+def believed(o_id, label, T, cov_rot, motion, kf, geom, mass_range, friction_range, protected) -> ObjectBelief:
+    """The belief of one body: its pose T, and its motion from motion_of_track (kf = (x, P) of the constant-velocity
+    filter stands in while there are fewer than 3 sightings)."""
+    cov = np.zeros((12, 12))
+    cov[3:6, 3:6] = cov_rot
+    cov[9:, 9:] = np.eye(3) * 0.5 ** 2
+    if motion is None:
+        x, P = kf
+        cov[:3, :3], cov[6:9, 6:9], cov[:3, 6:9], cov[6:9, :3] = P[:3, :3], P[3:, 3:], P[:3, 3:], P[3:, :3]
+        return ObjectBelief(o_id, label, T, np.r_[x[3:], 0, 0, 0], cov, geom, mass_range, friction_range, protected)
+    T = T.copy()
+    T[:2, 3] = motion["p"]
+    M = motion["cov"]
+    cov[:2, :2], cov[6:8, 6:8], cov[:2, 6:8], cov[6:8, :2] = M[:2, :2], M[2:, 2:], M[:2, 2:], M[2:, :2]
+    return ObjectBelief(o_id, label, T, np.r_[motion["v"], 0, 0, 0, 0], cov, geom, mass_range, friction_range,
+                        protected, decel=motion["decel"], driven=motion["driven"])
 
 
 class SceneModel:
@@ -649,9 +702,6 @@ class GaussianPerception:
                 if not idle:
                     return
 
-    def decel(self, k) -> tuple:
-        return decel_of_track(self.track.get(k, []))
-
     def belief(self, t: float) -> SceneBelief:
         objs = []
         for k, f in self.filters.items():
@@ -660,10 +710,7 @@ class GaussianPerception:
             o = self.model.objects[k]
             x, P = f.predict_to(t)
             T = np.eye(4); T[:3, :3] = self.R[k]; T[:3, 3] = x[:3]
-            cov = np.zeros((12, 12))
-            cov[:3, :3], cov[6:9, 6:9], cov[:3, 6:9], cov[6:9, :3] = P[:3, :3], P[3:, 3:], P[:3, 3:], P[3:, :3]
-            cov[3:6, 3:6] = np.eye(3) * np.radians(3) ** 2
-            cov[9:, 9:] = np.eye(3) * 0.5 ** 2
-            objs.append(ObjectBelief(k, o.label, T, np.r_[x[3:], 0, 0, 0], cov, o.geom, o.mass_range,
-                                     o.friction_range, o.protected, decel=self.decel(k)))
+            objs.append(believed(k, o.label, T, np.eye(3) * np.radians(3) ** 2,
+                                 motion_of_track(self.track.get(k, []), t, max(self.rms.get(k, 0.0), NOISE_MIN)),
+                                 (x, P), o.geom, o.mass_range, o.friction_range, o.protected))
         return SceneBelief(stamp=t, objects=objs, supports=[self.support] if self.support else [])

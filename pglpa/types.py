@@ -44,6 +44,9 @@ class ObjectBelief:
     # 12/2, the robot: rollouts that took only position and velocity and a fixed rolling resistance let an empty can
     # roll on to the edge that in fact stopped within 15 cm (deceleration 0.13-0.2 m/s^2 against the model's 0.002)
     decel: tuple = (float("nan"), float("inf"))
+    # s it has been speeding up for (something is driving it: a hand, a stick); 0 = it is not. While it is driven
+    # its speed at release is not known: rollouts let the drive go on for an unknown while (rollout.run)
+    driven: float = 0.0
 
     @property
     def p(self) -> np.ndarray:

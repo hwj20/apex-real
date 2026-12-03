@@ -17,7 +17,7 @@ import numpy as np
 
 from .. import api, llm, skills
 from ..perception.apriltag import CVFilter
-from ..perception.gaussian import Q_ACC, decel_of_track
+from ..perception.gaussian import Q_ACC, believed, motion_of_track
 from ..sim import rollout
 from ..types import CollisionProxy, ObjectBelief, SceneBelief
 
@@ -353,14 +353,11 @@ class SimBackend:
             if f.t is None or t_obs - f.t > 1.0:
                 continue
             x, P = f.predict_to(t_obs)
-            cov = np.zeros((12, 12)); cov[:3, :3], cov[6:9, 6:9] = P[:3, :3], P[3:, 3:]
-            cov[3:6, 3:6] = np.eye(3) * np.radians(3) ** 2; cov[9:, 9:] = np.eye(3) * 0.5 ** 2
             T = np.eye(4); T[:3, :3] = f.R; T[:3, 3] = x[:3]
             label, o = self.things[k]
             seen = [(tm, pm) for (tm, kk, pm, _) in self.meas if kk == k and tm <= t_obs]
-            objs.append(ObjectBelief(k, label, T, np.r_[x[3:], 0, 0, 0], cov, o.geom, o.mass_range,
-                                     o.friction_range, protected=(k == "g0"),
-                                     decel=decel_of_track(seen, POS_NOISE)))
+            objs.append(believed(k, label, T, np.eye(3) * np.radians(3) ** 2, motion_of_track(seen, t_obs, POS_NOISE),
+                                 (x, P), o.geom, o.mass_range, o.friction_range, k == "g0"))
         b = SceneBelief(stamp=t_obs, objects=objs, supports=[self.support])
         V = self.views
         now_view = V[-1][1] if V else head_view(self.world, self.cam)
