@@ -35,10 +35,12 @@ class StepResult:
 
 class PGLPA:
     def __init__(self, robot: skills.RobotPose, method: str = "pglpa_full", n_samples: int = stage1.N_SAMPLES,
-                 use_llm_weights: bool = True, reflex: bool = True, graph_trigger: bool = True):
+                 use_llm_weights: bool = True, reflex: bool = True, graph_trigger: bool = True,
+                 trained_graph: bool = False):
         """E3 ablations (plan §6): graph_trigger=False rolls out every tick (every tracked object dynamic);
         n_samples=1 is the single-sample rollout; reflex=False always waits for the language model."""
         self.robot, self.method, self.n, self.reflex, self.trigger = robot, method, n_samples, reflex, graph_trigger
+        self.trained_graph = trained_graph            # the graph's physics from the trained network (graphnet)
         self.stage1_s = skills.STAGE1_S               # s: Stage I with candidates, a running mean of its own runs
         self.weights = graph.Weights(ask=llm.vulnerability if use_llm_weights else None)
         self.calls = {"sim": 0, "llm": 0}
@@ -46,7 +48,7 @@ class PGLPA:
     def step(self, belief: SceneBelief) -> StepResult:
         T = StageTimer()
         with T("graph"):
-            sub = graph.risk_graph(belief, self.weights)
+            sub = graph.risk_graph(belief, self.weights, trained=self.trained_graph)
         if not self.trigger:                          # no trigger: everything is simulated, every tick
             sub = graph.Subgraph(sub.edges, sub.r_t, [o.id for o in belief.objects])
         elif not sub.triggered:

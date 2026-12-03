@@ -96,7 +96,10 @@ def pair_edge(a: ObjectBelief, b: ObjectBelief, horizon: float = HORIZON) -> tup
     return (t_min if t_min > 0 else np.inf), float(np.linalg.norm(r0 + v * t_min)) - R
 
 
-def risk_graph(belief: SceneBelief, weights: Weights, horizon: float = HORIZON) -> Subgraph:
+def risk_graph(belief: SceneBelief, weights: Weights, horizon: float = HORIZON, trained: bool = False) -> Subgraph:
+    """trained: the edges' physics from the trained network (graphnet) instead of the constant-velocity formulas."""
+    if trained:
+        return _trained_graph(belief, weights)
     edges = []
     objs = belief.objects
     for s in belief.supports:
@@ -117,7 +120,10 @@ def risk_graph(belief: SceneBelief, weights: Weights, horizon: float = HORIZON) 
             rho = w * np.exp(-tau / TAU0) * float(d < D0)
             edges.append(Edge(a.id, b.id, "pair", tau, d, w, rho))
     edges.sort(key=lambda e: -e.rho)
-    top = edges[:TOP_K]
+    return _subgraph(edges[:TOP_K])
+
+
+def _subgraph(top: list[Edge]) -> Subgraph:
     bodies = []
     for e in top:
         for n in (e.i, e.j):
@@ -125,3 +131,27 @@ def risk_graph(belief: SceneBelief, weights: Weights, horizon: float = HORIZON) 
                 if n not in bodies:
                     bodies.append(n)
     return Subgraph(edges=top, r_t=top[0].rho if top else 0.0, bodies=bodies)
+
+
+def _trained_graph(belief: SceneBelief, weights: Weights) -> Subgraph:
+    """rho = w * p, p = the network's P(the edge's two ends interact within T_TRIGGER s if nobody acts): the same
+    question the formula above answers with exp(-tau / TAU0) [d_min < D0], learned from rollouts. The subgraph is
+    the edges that pass the trigger (at most TOP_K); if none does, the strongest one, for the record."""
+    from . import graphnet
+    objs, s = belief.objects, belief.supports[0]
+    on = [o for o in objs if s.contains(o.p[:2])[0]]     # a body already off the table is not the graph's business
+    if not on:
+        return Subgraph([], 0.0)
+    n = len(on)
+    scene = graphnet.from_belief(SceneBelief(belief.stamp, on, belief.supports))
+    p, tau = graphnet.Net.load().edges(scene)
+    edges = []
+    for i, a in enumerate(on):
+        w = weights(a, "fall")
+        edges.append(Edge(a.id, s.name, "fall", float(tau[i, n]), 0.0, w, w * float(p[i, n])))
+        for j in range(i + 1, n):
+            b = on[j]
+            w = max(weights(a, b), weights(b, a))
+            edges.append(Edge(a.id, b.id, "pair", float(tau[i, j]), 0.0, w, w * float(p[i, j])))
+    edges.sort(key=lambda e: -e.rho)
+    return _subgraph([e for e in edges if e.rho > THETA_R][:TOP_K] or edges[:1])

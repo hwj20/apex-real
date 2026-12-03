@@ -4,6 +4,7 @@ The paper's method (12/2, as in APEX with a do-nothing test): the graph picks th
 nothing and then every candidate, and the language model decides every time from those outcomes.
 
     pglpa          graph -> rollouts -> the language model chooses from the rollout outcomes (no reflex, no Stage II)
+    pglpa_trained  the same with the graph's physics from the trained network (graphnet) instead of the formulas
     llm_state      APEX's baseline: the language model gets the state as text and names the skill call itself
     vlm_direct     a vision-language model gets the head image and names the skill call (vlm_direct2: two frames)
     reactive_ttc   a fixed time-to-contact rule
@@ -18,6 +19,7 @@ from . import baselines, pipeline, skills
 
 PIPE = {  # name -> PGLPA(...) arguments
     "pglpa": dict(method="pglpa_stage1", reflex=False),
+    "pglpa_trained": dict(method="pglpa_stage1", reflex=False, trained_graph=True),
     "pglpa_nodesc": dict(method="llm_graph", reflex=False),
     "pglpa_notrigger": dict(method="pglpa_stage1", reflex=False, graph_trigger=False),
     "pglpa_reflex": dict(method="pglpa_stage1"),
