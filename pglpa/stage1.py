@@ -86,17 +86,20 @@ def _p_and_tau(R: rollout.Rollouts, weights, belief, mover: str | None = None):
 def mover_of(R: rollout.Rollouts, weights, belief, hazard: str) -> str:
     """Whose path the robot acts on: in a knock, the body of the pair that moves; in a fall, the falling body itself.
     (12/1 sim S2: the pair's first name was the standing bottle, so every barrier was put where the bottle stands.)"""
-    objs = {o.id: o for o in belief.objects}
     who = []
-    for ev in R.events:
+    for i, ev in enumerate(R.events):
         h = harm_events(ev, weights, belief)
         if h:
             e = min(h, key=lambda e: e.t)
+            k = int(np.searchsorted(R.times, e.t))
             # ... among the bodies the rollouts moved: one the focused subgraph left standing has no path to act on
             # (12/3, state perception, seed 5 hit-or-miss #8: the subgraph held only the bottle, the rollouts had the
             # bottle touch the standing can, the can was the faster in the belief, and its track did not exist)
             pair = [x for x in (e.a, e.b) if x in R.tracks] if e.kind == "contact" else [e.a]
-            who.append(max(pair, key=lambda x: float(np.linalg.norm(objs[x].v))))
+            # ... and of those, the one that has come the farthest when it happens (12/3: until now the faster one
+            # in the belief; a can lying still that another will send into the bottle is as still there as the bottle)
+            who.append(max(pair, key=lambda x: float(np.linalg.norm((R.tracks[x][i][min(k, len(R.times) - 1)]
+                                                                     - R.tracks[x][i][0])[:2]))))
     return max(set(who), key=who.count) if who else hazard
 
 
@@ -149,7 +152,11 @@ def screen(belief: SceneBelief, sub: graph.Subgraph, weights: graph.Weights, rob
         # out of reach (12/1 sim: 'no reachable action' for the first 0.5-1.5 s of S1, then too late; the same
         # can was stopped by Reactive-TTC, which aims at the crossing itself)
         t_mid = float(np.median(t_harm)) if t_harm else tau
-        d = (track[min(len(track) - 1, 100)] - track[0])[:2]
+        # which way it goes: over the first stretch of its motion (a body that lies still until something sets it
+        # going, 12/3, has none before that)
+        moving = np.linalg.norm(np.diff(track[:, :2], axis=0), axis=1) > 0.005 * (R0.times[1] - R0.times[0])
+        k0 = int(np.argmax(moving))                     # 0 for a body already under way
+        d = (track[min(len(track) - 1, k0 + 100)] - track[k0])[:2]
         acts = [a for a in skills.candidates(robot, track, R0.times, t_mid, obj.geom.radius_xy(),
                                              half_width=half_width(obj, d), lead=lag, late=late)
                 if a.params.get("frac", 1.0) * late - (lag + skills.T_PLAN + a.t_exec) > 0]

@@ -22,7 +22,13 @@ from .types import Decision, OutcomeDescriptor, Predicate, PREDICATES, SceneBeli
 
 URL = os.environ.get("PGLPA_LLM_URL", "http://127.0.0.1:8000/v1")
 MODEL = os.environ.get("PGLPA_LLM_MODEL", "qwen3-vl-8b")
-CACHE = Path.home() / ".cache" / "pglpa_llm.json"
+# The judgments asked once per label and cached (vulnerability, mass and friction ranges, shape) are not pressed for
+# time, so they may come from a larger model than the one that decides in the loop (12/3: the 8B gave 'an empty
+# aluminium can bumps into a full unopened beer can' 0.8, speaking of glass shards; the 32B 0.3). A run that uses
+# another judge keeps its own cache file.
+JUDGE_URL = os.environ.get("PGLPA_JUDGE_URL", URL)
+JUDGE_MODEL = os.environ.get("PGLPA_JUDGE_MODEL", MODEL)
+CACHE = Path(os.environ.get("PGLPA_LLM_CACHE", Path.home() / ".cache" / "pglpa_llm.json"))
 _key = None
 
 
@@ -36,7 +42,7 @@ def _api_key() -> str:
 
 
 def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float = 15.0,
-              image_jpg: bytes | list[bytes] | None = None) -> tuple[dict, str, float]:
+              image_jpg: bytes | list[bytes] | None = None, judge: bool = False) -> tuple[dict, str, float]:
     """(parsed answer, raw text, seconds). The schema is enforced by the server (structured outputs). image_jpg:
     one image, or several in order, for the vision-language model to see with the prompt (the VLM-direct baseline)."""
     t = time.perf_counter()
@@ -47,8 +53,9 @@ def chat_json(prompt: str, schema: dict, max_tokens: int = 200, timeout: float =
         content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,"
                                                               + base64.b64encode(j).decode()}} for j in imgs]
         content.append({"type": "text", "text": prompt})
-    r = requests.post(f"{URL}/chat/completions", headers={"Authorization": f"Bearer {_api_key()}"},
-                      json={"model": MODEL, "max_tokens": max_tokens, "temperature": 0,
+    r = requests.post(f"{JUDGE_URL if judge else URL}/chat/completions",
+                      headers={"Authorization": f"Bearer {_api_key()}"},
+                      json={"model": JUDGE_MODEL if judge else MODEL, "max_tokens": max_tokens, "temperature": 0,
                             "messages": [{"role": "user", "content": content}],
                             "response_format": {"type": "json_schema",
                                                 "json_schema": {"name": "answer", "schema": schema}},
@@ -94,7 +101,7 @@ def vulnerability(label_a: str, label_b: str) -> float:
             {"type": "object", "properties": {"w": {"type": "number", "minimum": 0, "maximum": 1},
                                               "reason": {"type": "string", "maxLength": 160}},
              "required": ["w", "reason"]},
-            max_tokens=120)              # 60 cut a reason mid-string: truncated JSON (11/27)
+            max_tokens=120, judge=True)  # 60 cut a reason mid-string: truncated JSON (11/27)
         c[key] = {"w": float(ans["w"]), "reason": ans["reason"]}
         _save(c)
     return c[key]["w"]
@@ -108,7 +115,7 @@ def shape_of(label: str) -> str:
     if key not in c:
         ans, _, _ = chat_json(f"Which simple shape is a typical {label} closest to: sphere, box or cylinder?",
                               {"type": "object", "properties": {"shape": {"enum": ["sphere", "box", "cylinder"]}},
-                               "required": ["shape"]}, max_tokens=20)
+                               "required": ["shape"]}, max_tokens=20, judge=True)
         c[key] = ans["shape"]
         _save(c)
     return c[key]
@@ -121,13 +128,17 @@ def physics_ranges(label: str) -> dict:
     if key not in c:
         # grams: asked for kg, the model gave a tennis ball 55-60 'kg' (11/27); grams is how people say it
         ans, _, _ = chat_json(
-            f"A typical {label} on a table, with whatever it may contain: its total mass in grams when lightest "
-            f"(e.g. empty) and when heaviest (e.g. full, contents included), and a range for its sliding friction "
-            f"coefficient on a laminate table.",
+            f"A {label} on a table, taken as it is named: if the name says what state it is in (full, empty, "
+            f"unopened, ...), that is its state; if it does not, it may be anywhere between empty and full. Its "
+            f"total mass in grams, contents included, at the lightest and at the heaviest it can then be, and a "
+            f"range for its sliding friction coefficient on a laminate table.",
             {"type": "object", "properties": {"grams_lightest": {"type": "number"}, "grams_heaviest": {"type": "number"},
                                               "mu_lo": {"type": "number"}, "mu_hi": {"type": "number"}},
-             "required": ["grams_lightest", "grams_heaviest", "mu_lo", "mu_hi"]}, max_tokens=60)
-        # 12/1: asked for one range, 'aluminum can' came back 10-15 g (empty only); the two states make it say both
+             "required": ["grams_lightest", "grams_heaviest", "mu_lo", "mu_hi"]}, max_tokens=60, judge=True)
+        # 12/1: asked for one range, 'aluminum can' came back 10-15 g (empty only); the two states make it say both.
+        # 12/3: until now the question asked for lightest (empty) to heaviest (full) whatever the name said, and a
+        # 'full unopened beer can' and an 'empty aluminium can' both came back 14-420 g. Labels cached before
+        # (the cans and bottle of the 12/3 batches) keep the answers those batches ran with.
         lo, hi = sorted((ans["grams_lightest"], ans["grams_heaviest"]))
         c[key] = {"mass": (lo / 1000.0, hi / 1000.0), "friction": (ans["mu_lo"], ans["mu_hi"])}
         _save(c)

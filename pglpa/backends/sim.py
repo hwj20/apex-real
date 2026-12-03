@@ -123,7 +123,12 @@ class World:
         self.g_can, self.g_bottle = (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("g_g1", "g_g0"))
         if "decel" in L:                                          # this launch's own rolling resistance
             rollout.set_decel(self.m, self.m.body("g1").id, objs[0], L["decel"])
+        for e in L.get("extra", []):                              # a can at rest has its own, once it is set going
+            if "decel" in e:
+                rollout.set_decel(self.m, self.m.body(e["id"]).id, next(o for o in objs if o.id == e["id"]), e["decel"])
+        self.g_things = {mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{k}") for k in self.moving if k != "g0"}
         self.harmless_fall = bool(L.get("harmless_fall"))
+        self.harmless = {e["id"] for e in L.get("extra", []) if e.get("harmless_fall")}   # e.g. an empty can
         self.touched = False
         self.support, self.gone = support, set()
 
@@ -132,7 +137,7 @@ class World:
 
     def outcome(self) -> dict:
         low = {k: k in self.gone for k in self.moving}
-        other = any(v for k, v in low.items() if k not in ("g1", "g0"))
+        other = any(v for k, v in low.items() if k not in ("g1", "g0") and k not in self.harmless)
         return {"fell": low["g1"], "touched": self.touched, "touched_bottle": self.touched, "fell_other": other,
                 "robot_touched": self.robot_touched,          # the robot's hand met the launched object
                 "unstable": int(sum(w.number for w in self.d.warning)),   # the physics blew up and was reset: void
@@ -142,7 +147,8 @@ class World:
         """Let the scene run until it is over - the bottle has been touched, something has left the table, or
         everything has lain still for half a second - and say when that was."""
         still = 0.0
-        while self.d.time < t_max and not (self.touched or self.gone):
+        while self.d.time < t_max and not (self.touched or (self.gone - self.harmless)):   # an empty can
+            # going over is not the end of it: what pushed it may follow
             self.step_to(self.d.time + 0.1)
             v = max(float(np.linalg.norm(self.d.qvel[a:a + 3])) for a in
                     (self.m.jnt_dofadr[self.m.body(k).jntadr[0]] for k in self.moving))
@@ -181,12 +187,13 @@ class World:
                     self.d.mocap_quat[mid] = self.active.quat
             mujoco.mj_step(self.m, self.d)
             for c in self.d.contact[:self.d.ncon]:
-                if {c.geom1, c.geom2} == {self.g_can, self.g_bottle}:
-                    self.touched = True
+                if self.g_bottle in (c.geom1, c.geom2) and ({c.geom1, c.geom2} & self.g_things):
+                    self.touched = True                    # the launched can, or a thing it sent on (12/3)
                 if self.g_hand is not None and {c.geom1, c.geom2} == {self.g_hand, self.g_bottle}:
                     self.touched = True                    # the robot's own arm knocking the bottle is harm as well
-                elif self.g_hand is not None and {c.geom1, c.geom2} == {self.g_can, self.g_hand}:
-                    self.robot_touched = True
+                elif self.g_hand is not None and self.g_hand in (c.geom1, c.geom2) and \
+                        ({c.geom1, c.geom2} & self.g_things):  # the hand met a thing on the table (the launched
+                    self.robot_touched = True                  # one, or another that lay there: 12/3, the bump)
             for k in self.moving:                      # past the table's outline: nothing holds it up any more
                 if k not in self.gone and not self.support.contains(self.d.body(k).xpos[:2])[0]:
                     self.gone.add(k)                   # (the table top is a plane in the model: sim/rollout.py)

@@ -16,10 +16,10 @@ import numpy as np
 
 from .backends.sim import S2_BOTTLE
 
-SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9, "S6": 10}
-ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12, "S6": 0.12}   # m toward the table: where the robot stands for the knock scenarios
-MIXED = ("S2X",)                          # launches part hazard, part benign: each carries 'harmful'
-HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.45, "S6": -0.30}  # rad, + = left: the head turned to hold both the bottle and the can's start in
+SEED_OF = {"S1": 1, "S2": 2, "S3": 3, "S4": 4, "S1L": 5, "S2L": 6, "S5H": 7, "S5B": 8, "S2X": 9, "S6": 10, "S5": 11}
+ROBOT_FWD = {"S2": 0.12, "S2L": 0.12, "S2X": 0.12, "S6": 0.12, "S5": 0.12}   # m toward the table: where the robot stands for the knock scenarios
+MIXED = ("S2X", "S5")                          # launches part hazard, part benign: each carries 'harmful'
+HEAD_PAN = {"S2": -0.60, "S2L": -0.775, "S2X": -0.775, "S4": -0.45, "S6": -0.30, "S5": -0.775}  # rad, + = left: the head turned to hold both the bottle and the can's start in
                                         # the image (12/2: looking straight ahead, the can started outside it)
 
 
@@ -90,6 +90,30 @@ def launch(scen: str, rng, can, bottle, support) -> dict:
         v = d / np.linalg.norm(d) * speed
         return rolled({"p": [x0, y0], "v": v.tolist(), "label": can.label, "tau_nom": tau,
                        "bottle_xy": list(S2_BOTTLE)}, rng)
+    if scen == "S5":
+        # something in the way, as a matter of mass (12/3; S5H / S5B below were a first form, before pushes and
+        # rolling resistance). The knock of S2L - the same bottle, the same start 58-64 cm off, the robot where it
+        # stands for S2L - with a full can A as the launched one, and another can B lying at rest across A's line,
+        # 14-18 cm before the bottle. Half the Bs are full, half empty: by position, velocity and shape the two
+        # scenes are one. A full B takes the blow: A stops against it and B rolls on at about a third of A's speed,
+        # as far as the bottle only if it rolls far enough. An empty B (15 g against 350 g) is swept along into
+        # the bottle. Whether the thing in the way saves the bottle is in the masses, which only the names tell,
+        # and in what a collision does with them.
+        b = np.array(S2_BOTTLE)
+        x0, y0 = b[0] + rng.uniform(0.58, 0.64), b[1] + rng.uniform(-0.03, 0.03)
+        d = b - np.array([x0, y0]); dist = float(np.linalg.norm(d)); u = d / dist
+        speed = rng.uniform(0.12, 0.25)
+        pB = b - u * rng.uniform(0.14, 0.18)
+        full, empty = ("full unopened beer can", 0.35), ("empty aluminium can", 0.015)
+        B = full if rng.uniform() < 0.5 else empty
+        dB = float(np.exp(rng.uniform(np.log(0.008), np.log(0.2))))
+        L = rolled({"p": [x0, y0], "v": (u * speed).tolist(), "label": full[0], "tau_nom": (dist - 0.09) / speed,
+                    "bottle_xy": list(S2_BOTTLE),
+                    "extra": [{"id": "g2", "p": pB.tolist(), "mass": B[1], "label": B[0], "decel": dB,
+                               "harmless_fall": B is empty}],
+                    "kind": "full B" if B is full else "empty B"}, rng)
+        L["mass"] = full[1]
+        return L
     if scen in ("S5H", "S5B"):
         # the bump (12/2): can A rolls toward the robot's edge and can B lies at rest in its way, 9-12 cm from the
         # edge. Up to the contact the two variants move alike; what follows depends on the masses, which only the
