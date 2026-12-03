@@ -70,7 +70,11 @@ def _geom_xml(o: ObjectBelief, name: str) -> str:
     if g.kind == "sphere":
         return f'<geom name="{name}" type="sphere" size="{g.size[0]}" condim="6" priority="1" {rgba}/>'
     if g.kind == "box":
-        return f'<geom name="{name}" type="box" size="{g.size[0]} {g.size[1]} {g.size[2]}" condim="4" priority="1" {rgba}/>'
+        # a box does not roll: its contacts are plain sliding friction and, by priority 2, they stay so against a
+        # roller, as the arm's do (12/2: a can rolling into a standing block at 6 cm/s came back faster than it
+        # went and crossed the whole table - the rolling-friction contact turning its spin into a rebound, the
+        # artifact the arm's bodies were cured of on 11/27)
+        return f'<geom name="{name}" type="box" size="{g.size[0]} {g.size[1]} {g.size[2]}" condim="3" priority="2" {rgba}/>'
     return f'<geom name="{name}" type="cylinder" size="{g.size[0]} {g.size[1]}" condim="6" priority="1" {rgba}/>'
 
 
@@ -81,6 +85,27 @@ PARK = (0.0, 0.0, 50.0)     # where a variant's unused robot bodies wait, far fr
 # for 2 s (deceleration < 0.02 m/s^2, so under 6e-5 m at r 3 cm). The 2e-4 used before stopped the same can in 8 cm
 # in every rollout, and a slow can heading off the edge read as harmless (harm in 12-25 % of futures).
 ROLL = 3e-5
+# A rolling body's deceleration is not known beforehand: the same can rolled on at 0.008 m/s^2 after a clean push and
+# stopped at 0.13-0.2 after a shove (12/2). So it is a quantity of the belief (ObjectBelief.decel, estimated from the
+# track) and every sampled future draws its own value: from this range when nothing has been observed, narrowed by
+# the observation as it comes in. The value is then turned into the body's rolling friction.
+DECEL_RANGE = (0.003, 0.3)     # m/s^2, log-uniform: from 'rolls across the table' to 'stops within a hand's width'
+DECEL_PER_ROLL = 0.6 * 9.81    # a = DECEL_PER_ROLL * c / r for a rolling cylinder or ball in this model (measured)
+
+
+def sample_decel(decel: tuple, rng, nominal: bool = False) -> float:
+    """One deceleration for one future: the prior range weighted by how well each value agrees with the observed
+    (mean, std)."""
+    lo, hi = DECEL_RANGE
+    mean, std = decel
+    seen = np.isfinite(mean) and np.isfinite(std)
+    if nominal:
+        return float(np.clip(mean, lo, hi)) if seen else float(np.sqrt(lo * hi))
+    a = np.exp(rng.uniform(np.log(lo), np.log(hi), 64))
+    if not seen:
+        return float(a[0])
+    w = np.exp(-0.5 * ((a - mean) / max(std, 1e-4)) ** 2) + 1e-300
+    return float(rng.choice(a, p=w / w.sum()))
 
 
 def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = ()) -> str:
@@ -89,10 +114,15 @@ def build_xml(belief: SceneBelief, dynamic: list[str], robot: list[RobotBody] = 
     lo, hi = s.polygon.min(0), s.polygon.max(0)
     c, h = (lo + hi) / 2, (hi - lo) / 2
     th = 0.015
+    # The table top is a plane, and a body has left the table when its centre is past the support's outline
+    # (_events here, World.step_to in the simulated world). 12/2: as a box, the table made a rolling cylinder's
+    # speed jump by a fifth with nothing touching it, and a can stopped by a block came back three times faster
+    # than it bounced (cylinder-on-box contacts; on a plane the same can keeps its speed to a percent). The box was
+    # also the outline's bounding box, so along a slanted edge a can rolled on over table that is not there.
     parts = [f'<mujoco model="pglpa"><option timestep="{DT}" integrator="Euler" cone="pyramidal"/>',
              '<default><geom friction="0.5 0.005 {ROLL}" solref="0.01 1"/></default><worldbody>'.format(ROLL=ROLL),
-             f'<geom name="floor" type="plane" pos="0 0 {-TABLE_H}" size="20 20 0.1"/>',
-             f'<geom name="table" type="box" pos="{c[0]} {c[1]} {-th}" size="{h[0]} {h[1]} {th}" friction="0.5 0.005 {ROLL}"/>']
+             f'<geom name="floor" type="plane" pos="0 0 {-TABLE_H}" size="20 20 0.1" contype="0" conaffinity="0"/>',
+             f'<geom name="table" type="plane" pos="{c[0]} {c[1]} 0" size="{h[0]} {h[1]} 0.1" friction="0.5 0.005 {ROLL}"/>']
     for o in belief.objects:
         p = o.p
         q = _quat(o.T_WO[:3, :3])
@@ -181,6 +211,9 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
             m.body_inertia[bid[k]] *= mass / max(m.body_mass[bid[k]], 1e-9)
             m.body_mass[bid[k]] = mass
             m.geom_friction[gid[k], 0] = mu
+            rolls = o.geom.kind == "sphere" or (o.geom.kind == "cylinder" and abs(o.T_WO[2, 2]) < 0.5)
+            if rolls:                                     # this future's rolling resistance (see DECEL_RANGE)
+                m.geom_friction[gid[k], 2] = sample_decel(o.decel, rng, nominal) * o.geom.size[0] / DECEL_PER_ROLL
         # the solver's inverse weights are computed at compile time from the compiled masses: without this a 20 g
         # block kept the contact of its 125 g default-density self and slid 4x too far, bouncing (11/27)
         mujoco.mj_setConst(m, scratch)
@@ -260,22 +293,24 @@ def run(belief: SceneBelief, dynamic: list[str], n: int = 16, horizon: float = 3
 
 
 def _events(belief, bodies, tracks, gaps, i, times) -> list[Event]:
-    """gaps[(a, b)] = (T,) surface gap of the pair in this rollout, from the physics."""
+    """gaps[(a, b)] = (T,) surface gap of the pair in this rollout, from the physics. A body falls when its centre
+    passes the support's outline; what it touches after that does not count (the plane goes on under it)."""
     s = belief.supports[0]
-    ev = []
+    ev, gone = [], {}
     for k, o in bodies.items():
         P = tracks[k][i]
-        bottom = o.geom.bottom()
         off = ~s.contains(P[:, :2])
-        dropped = P[:, 2] < bottom - 0.05
-        if dropped.any():
-            j = int(np.argmax(off)) if off.any() else int(np.argmax(dropped))
+        if off.any():
+            j = int(np.argmax(off))
+            gone[k] = float(times[j])
             ev.append(Event("fall", k, s.name, float(times[j]), tuple(P[j])))
     V = {k: np.gradient(tracks[k][i], times, axis=0) for k in bodies}
     for (k, k2), gap in gaps.items():
         hit = gap < CONTACT_EPS
         if hit.any():
             j = int(np.argmax(hit))
+            if times[j] >= min(gone.get(k, np.inf), gone.get(k2, np.inf)):
+                continue
             v2 = V[k2][j] if k2 in bodies else 0.0          # a resting object or the robot's body: the object's own speed
             ev.append(Event("contact", k, k2, float(times[j]), tuple(tracks[k][i][j]),
                             float(np.linalg.norm(V[k][j] - v2))))

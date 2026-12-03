@@ -110,6 +110,7 @@ class World:
         self.active, self.t_act = None, None
         self.g_can, self.g_bottle = (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("g_g1", "g_g0"))
         self.touched = False
+        self.support, self.gone = support, set()
 
     def pose(self, k):
         return self.d.body(k).xpos.copy(), self.d.body(k).xmat.reshape(3, 3).copy()
@@ -127,6 +128,11 @@ class World:
             for c in self.d.contact[:self.d.ncon]:
                 if {c.geom1, c.geom2} == {self.g_can, self.g_bottle}:
                     self.touched = True
+            for k in self.ids:                         # past the table's outline: nothing holds it up any more
+                if k not in self.gone and not self.support.contains(self.d.body(k).xpos[:2])[0]:
+                    self.gone.add(k)                   # (the table top is a plane in the model: sim/rollout.py)
+                    gid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{k}")
+                    self.m.geom_contype[gid] = self.m.geom_conaffinity[gid] = 0
 
 
 def all_robot_bodies(robot):

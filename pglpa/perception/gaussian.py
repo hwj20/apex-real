@@ -503,6 +503,7 @@ def _sub(n: int, *A):
 # saw harm in 12-25 % of futures and PGLPA never acted. A released object rolls or slides with |a| well under
 # 0.3 m/s^2; the push itself (the hand) is over before a prediction matters.
 Q_ACC = 0.3
+DECEL_WINDOW = 1.5     # s of sightings the deceleration is fitted to
 
 
 class GaussianPerception:
@@ -517,6 +518,7 @@ class GaussianPerception:
         self.last = {k: o.T_rest.copy() for k, o in model.objects.items()}   # last known pose: the rest pose first
         self.last_depth_t = None
         self.search_i = 0
+        self.track = {}                                          # per object: its recent sightings (t, position)
         self.pool = ThreadPoolExecutor(8)                        # tracked objects register in parallel
         self.reg = {k: ModelTree(o.mu, o.rgb) for k, o in model.objects.items()}
 
@@ -548,6 +550,7 @@ class GaussianPerception:
         f.r_pos = max(rms, NOISE_MIN)
         f.update(T[:3, 3], T[:3, :3], t)
         self.R[k], self.rms[k], self.last[k] = T[:3, :3], rms, T
+        self.track[k] = [(tt, p) for tt, p in self.track.get(k, []) if t - tt <= 2 * DECEL_WINDOW] + [(t, T[:3, 3].copy())]
 
     def _fit(self, k, P, C, T0, gate, surface=True):
         """ICP of object k from T0 on the observed points near it -> (T, rms) or None. surface: the points within
@@ -617,6 +620,24 @@ class GaussianPerception:
                 if not idle:
                     return
 
+    def decel(self, k) -> tuple:
+        """(mean, std) of how fast object k is slowing along its path, m/s^2, from its sightings of the last
+        DECEL_WINDOW s: a parabola fitted to the distance along the path. (nan, inf) until it has moved enough."""
+        h = [(t, p) for t, p in self.track.get(k, []) if self.track[k][-1][0] - t <= DECEL_WINDOW]
+        if len(h) < 5:
+            return (float("nan"), float("inf"))
+        T = np.array([t for t, _ in h]) - h[-1][0]
+        P = np.array([p[:2] for _, p in h])
+        d = P[-1] - P[0]
+        if np.linalg.norm(d) < 0.03 or T[-1] - T[0] < 0.5:
+            return (float("nan"), float("inf"))
+        s_ = (P - P[0]) @ (d / np.linalg.norm(d))
+        X = np.c_[np.ones(len(T)), T, T ** 2]
+        c, res, *_ = np.linalg.lstsq(X, s_, rcond=None)
+        var = max(float(np.mean((X @ c - s_) ** 2)), 0.004 ** 2)
+        cov = var * np.linalg.inv(X.T @ X)
+        return (float(-2 * c[2]), float(2 * np.sqrt(cov[2, 2])))
+
     def belief(self, t: float) -> SceneBelief:
         objs = []
         for k, f in self.filters.items():
@@ -630,5 +651,5 @@ class GaussianPerception:
             cov[3:6, 3:6] = np.eye(3) * np.radians(3) ** 2
             cov[9:, 9:] = np.eye(3) * 0.5 ** 2
             objs.append(ObjectBelief(k, o.label, T, np.r_[x[3:], 0, 0, 0], cov, o.geom, o.mass_range,
-                                     o.friction_range, o.protected))
+                                     o.friction_range, o.protected, decel=self.decel(k)))
         return SceneBelief(stamp=t, objects=objs, supports=[self.support] if self.support else [])

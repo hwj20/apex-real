@@ -40,6 +40,10 @@ class ObjectBelief:
     mass_range: tuple[float, float] = (0.05, 0.2)
     friction_range: tuple[float, float] = (0.3, 0.8)
     protected: bool = False                      # a body to keep from harm (cup of water, plush toy)
+    # how fast it is slowing along its path, m/s^2 (mean, std), from its own track; (nan, inf) = not observed yet.
+    # 12/2, the robot: rollouts that took only position and velocity and a fixed rolling resistance let an empty can
+    # roll on to the edge that in fact stopped within 15 cm (deceleration 0.13-0.2 m/s^2 against the model's 0.002)
+    decel: tuple = (float("nan"), float("inf"))
 
     @property
     def p(self) -> np.ndarray:
