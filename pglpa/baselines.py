@@ -7,8 +7,12 @@ or the contact's height) in W through the same camera pose the other methods use
 """
 from __future__ import annotations
 
+import base64
+import os
+
 import cv2
 import numpy as np
+import requests
 
 from . import llm, skills
 from .pipeline import StepResult
@@ -189,3 +193,47 @@ def llm_state(belief, robot: skills.RobotPose) -> StepResult:
         return StepResult(Decision(True, "[out of reach: not executed] " + ans["reason"], None, path="full"), None,
                           llm_record=rec, timing=T.records)
     return StepResult(Decision(True, ans["reason"], 0, path="full"), a, llm_record=rec, timing=T.records)
+
+
+# ---------------------------------------------------------------- a vision-language-action model, zero-shot
+VLA_URL = os.environ.get("PGLPA_VLA_URL", "http://127.0.0.1:8003")
+VLA_INSTRUCTION = "stop the object on the table from falling off or hitting another object"
+VLA_STEP = 0.16        # s: one action per perception tick
+
+
+class VLAHand:
+    """OpenVLA (the released 7B weights, no fine-tuning) steering the robot's right hand (12/3). At every tick it
+    is shown the head camera's view, with the robot's own arm in it, and one instruction for every scenario; its
+    answer is an end-effector displacement in the robot's frame (x forward, y left, z up; un-normalised with the
+    statistics of one of its training sets), which moves the hand's target by that much, no faster than the arm
+    moves and no farther than it reaches. The hand starts where the arm rests."""
+
+    def __init__(self, robot: skills.RobotPose, arm: str = "right", unnorm_key: str = "bridge_orig"):
+        self.robot, self.arm, self.key = robot, arm, unnorm_key
+        self.hand = np.array(robot.rest_W[arm], float)
+
+    def step(self, bgr: np.ndarray) -> StepResult:
+        T = StageTimer()
+        jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+        with T("vla"):
+            r = requests.post(f"{VLA_URL}/act", headers={"Authorization": f"Bearer {llm._api_key()}"},
+                              json={"image": base64.b64encode(jpg).decode(), "instruction": VLA_INSTRUCTION,
+                                    "unnorm_key": self.key}, timeout=30)
+            r.raise_for_status()
+            a = r.json()
+        fwd, left = self.robot.T_W_body[:3, 0], self.robot.T_W_body[:3, 1]
+        d = fwd * a["action"][0] + left * a["action"][1] + np.array([0.0, 0.0, 1.0]) * a["action"][2]
+        n = float(np.linalg.norm(d))
+        if n > skills.ARM_SPEED * VLA_STEP:                # no faster than the arm
+            d *= skills.ARM_SPEED * VLA_STEP / n
+        p = self.hand + d
+        sh = self.robot.shoulders_W[self.arm]
+        v = p - sh
+        if np.linalg.norm(v[:2]) > skills.REACH:           # no farther than it reaches
+            v[:2] *= skills.REACH / np.linalg.norm(v[:2])
+        p = sh + v
+        p[2] = float(np.clip(p[2], -0.12, 0.30))
+        self.hand = p
+        act = Action("HAND", {"point": p.tolist()}, VLA_STEP, self.arm)
+        return StepResult(Decision(True, "vla step", 0, path="full"), act,
+                          llm_record={"action": a["action"], "latency_s": a.get("seconds")}, timing=T.records)

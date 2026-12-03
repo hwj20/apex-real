@@ -53,11 +53,11 @@ def main():
             L["harmful"] = bool(out["harm"])
         for name in a.methods.split(","):
             m = methods.make(name)
-            if name != "none" and not name.startswith("reactive_ttc"):
+            if name != "none" and not name.startswith("reactive_ttc") and not name.startswith("vla"):
                 llm.warm()                         # a process's first request is slow (the robot does the same)
             for i, L in enumerate(Ls):             # every method meets the same launches
                 be = SimBackend(L, model, robot, cam, support, np.random.default_rng(1000 + i + 7919 * a.seed),
-                                images=m.needs_images, perception=a.perception)
+                                images="robot" if m.streaming else m.needs_images, perception=a.perception)
                 r = api.run_trial(be, m.begin(robot), scen, be.seconds)
                 r["launch"], r["perception"] = L, a.perception
                 log.write(json.dumps(r) + "\n"); log.flush()

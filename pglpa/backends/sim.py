@@ -119,7 +119,7 @@ class World:
             self.d.qvel[j.dofadr[0]:j.dofadr[0] + 6] = qv
         mujoco.mj_forward(self.m, self.d)
         self.active, self.t_act, self.t_back, self.g_hand, self.robot_touched = None, None, None, None, False
-        self.t_cancel = None
+        self.t_cancel, self._hand, self.hand_arm = None, None, None
         self.g_can, self.g_bottle = (mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n) for n in ("g_g1", "g_g0"))
         if "decel" in L:                                          # this launch's own rolling resistance
             rollout.set_decel(self.m, self.m.body("g1").id, objs[0], L["decel"])
@@ -161,6 +161,25 @@ class World:
         """The action starts at time `at` (default: now)."""
         self.active, self.t_act = skills.body_for(robot, action), self.d.time if at is None else at
         self.g_hand = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{self.active.name}")
+
+    def hand(self, action, robot, at: float | None = None):
+        """A hand steered step by step (12/3: a policy that outputs motions, not skill calls): from where it is at
+        time `at` straight to the action's point, at the arm's speed. The body is the bar a BLOCK lays down."""
+        t = self.d.time if at is None else at
+        if self._hand is None:
+            self._hand = (t, np.array(robot.rest_W[action.arm], float), t, np.array(robot.rest_W[action.arm], float))
+        p0, p1 = self.hand_point(t), np.array(action.params["point"], float)
+        self._hand = (t, p0, t + max(float(np.linalg.norm(p1 - p0)) / skills.ARM_SPEED, 1e-3), p1)
+        self.hand_arm = action.arm
+        yaw = skills.barrier_pose(robot, action.arm, p1)[1]
+        self.active = rollout.RobotBody(f"barrier_{action.arm}", skills.BARRIER_HALF,
+                                        lambda tt: skills.barrier_pose(robot, action.arm, self.hand_point(tt))[0], yaw=yaw)
+        self.t_act = 0.0                                  # its path is a function of the trial's own clock
+        self.g_hand = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, f"g_{self.active.name}")
+
+    def hand_point(self, t: float) -> np.ndarray:
+        t0, p0, t1, p1 = self._hand
+        return p0 + (p1 - p0) * float(np.clip((t - t0) / max(t1 - t0, 1e-6), 0.0, 1.0))
 
     def cancel(self, at: float | None = None):
         """From time `at` (default: now) the hand goes back the way it came, as fast, and is then out of the scene."""
@@ -266,7 +285,13 @@ class SimBackend:
 
     def __init__(self, L: dict, model, robot: skills.RobotPose, cam: dict, support, rng, images: bool = False,
                  pad: float = 1.5, perception: str = "state"):
+        """images: True = the head's view of the scene; 'robot' = with the robot's own model in it (sim.robot_view),
+        its arm where a steered hand is: what a policy that watches its own arm has to be shown."""
         self.world = World(model, support, L, all_robot_bodies(robot))
+        self.rv = None
+        if images == "robot":
+            from ..sim.robot_view import RobotView
+            self.rv = RobotView(self.world, robot)
         self.robot, self.cam, self.support, self.rng, self.images = robot, cam, support, rng, images
         # how long a trial runs: until the scene left alone is over ('t_end', from the runner) and a second more
         self.seconds = (L["t_end"] + 1.0) if "t_end" in L else L.get("seconds") or (L.get("tau_nom") or 3.0) + pad
@@ -349,7 +374,7 @@ class SimBackend:
             if p[2] > -0.05 and self._in_view(p):      # on the table (a fallen object leaves the view) and in the image
                 self.meas.append((self.t, k, p + self.rng.normal(0, POS_NOISE, 3) * [1, 1, 0.3], R))
         if self.images:
-            self.views.append((self.t, head_view(self.world, self.cam)))
+            self.views.append((self.t, self._shot()))
         if self.t < self.busy_until:                   # the method was still computing when this frame came
             return None
         t_obs = self.t - FRAME_AGE                     # what the robot knows now: sightings up to FRAME_AGE ago
@@ -367,7 +392,7 @@ class SimBackend:
                                  (x, P), o.geom, o.mass_range, o.friction_range, k == "g0"))
         b = SceneBelief(stamp=t_obs, objects=objs, supports=[self.support])
         V = self.views
-        now_view = V[-1][1] if V else head_view(self.world, self.cam)
+        now_view = V[-1][1] if V else self._shot()
         return api.Obs(b, now_view["T_WC"], now_view["K"], image=lambda: now_view["bgr"],
                        earlier=lambda: (V[-4][1]["bgr"], V[-1][0] - V[-4][0]) if len(V) > 3 else None)
 
@@ -392,7 +417,17 @@ class SimBackend:
     def spent(self, seconds: float) -> None:
         self.busy_until = self.t + seconds
 
+    def _shot(self) -> dict:
+        if self.rv is None:
+            return head_view(self.world, self.cam)
+        w = self.world
+        self.rv.sync(w, hand=(w.hand_arm, w.hand_point(w.d.time)) if w._hand is not None else None)
+        return head_view(self.rv, self.cam)
+
     def act(self, action, method=None) -> None:
+        if action.skill == "HAND":                     # one step of a steered hand
+            self.world.hand(action, self.robot, at=self.busy_until)
+            return
         # the command leaves when the method has finished computing; until then the world runs on, frame by frame
         # (12/2: jumping the world ahead to that moment here made the frames in between show one frozen scene,
         # and the tracker read the can as stopped)

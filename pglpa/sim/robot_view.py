@@ -84,7 +84,7 @@ class RobotView:
         mujoco.mj_kinematics(self.m, self.d)
         return self.d.body(ARM[side][1]).xpos.copy(), self.d.body(ARM[side][2]).xpos.copy()
 
-    def solve(self, side: str, hand: np.ndarray, level: bool = True) -> np.ndarray:
+    def solve(self, side: str, hand: np.ndarray, level: bool = True, start=None) -> np.ndarray:
         """Joint angles that put the hand's base (the wrist-roll body) at `hand` (W), the hand lying level if asked:
         Gauss-Newton on the model's own kinematics, from a few starts, inside the joint ranges."""
         lo = np.array([self.m.jnt_range[self.m.joint(j + ARM[side][0]).id] for j in JOINTS])
@@ -93,9 +93,9 @@ class RobotView:
             r = jaw - hand
             return np.r_[r, 0.5 * (jaw[2] - wrist[2])] if level else r
         best, keep = None, self.d.qpos.copy()
-        for q0 in ([0.0, 1.2, 1.6, 0.4], [0.0, 0.6, 1.0, 0.4], [0.0, 2.0, 2.4, 0.0], FOLDED):
+        for q0 in ([start] if start is not None else ([0.0, 1.2, 1.6, 0.4], [0.0, 0.6, 1.0, 0.4], [0.0, 2.0, 2.4, 0.0], FOLDED)):
             q = np.array(q0, float)
-            for _ in range(60):
+            for _ in range(20 if start is not None else 60):
                 r = res(q)
                 J = np.column_stack([(res(q + 1e-4 * e) - r) / 1e-4 for e in np.eye(4)])
                 q = np.clip(q - np.linalg.lstsq(J.T @ J + 1e-4 * np.eye(4), J.T @ r, rcond=None)[0], lo[:, 0], lo[:, 1])
@@ -123,13 +123,13 @@ class RobotView:
         return (skills.shifted(self.robot, dy).shoulders_W["left"] - self.robot.shoulders_W["left"]) if dy else np.zeros(3)
 
     # -- one frame ----------------------------------------------------------------
-    def sync(self, world, action=None, t: float = 0.0, back: bool = False) -> None:
+    def sync(self, world, action=None, t: float = 0.0, back: bool = False, hand=None) -> None:
         """Objects where the physics has them; the acting arm t seconds into its motion (0 = at rest, t_exec and
         later = in place), on a straight line in joint space; back = on its way home after being called off."""
-        for k in self.objects:
+        for k in self.objects:                         # world: the physics world, or {id: (position, quaternion)}
             mid = self.m.body("v_" + k).mocapid[0]
-            self.d.mocap_pos[mid] = world.d.body(k).xpos
-            self.d.mocap_quat[mid] = world.d.body(k).xquat
+            pos, quat = world[k] if isinstance(world, dict) else (world.d.body(k).xpos, world.d.body(k).xquat)
+            self.d.mocap_pos[mid], self.d.mocap_quat[mid] = pos, quat
         for s in ARM:
             self.d.qpos[self._adr[s]] = FOLDED
         if action is not None and action.skill == "BLOCK":
@@ -141,4 +141,12 @@ class RobotView:
             R = self.d.body("chassis").xmat.reshape(3, 3)
             self.d.qpos[self.m.jnt_qposadr[self.m.joint("slide_joint_x").id]] = float(R[:, 0] @ sh)
             self.d.qpos[self.m.jnt_qposadr[self.m.joint("slide_joint_y").id]] = float(R[:, 1] @ sh)
+        if hand is not None:                           # (arm, where its hand's tip is): a steered hand
+            side, tip = hand
+            sh = self.robot.shoulders_W[side]
+            u = np.r_[(tip - sh)[:2], 0.0]; u /= np.linalg.norm(u) + 1e-9
+            self._last = getattr(self, "_last", {})
+            q = self.solve(side, np.asarray(tip, float) - u * 0.10, level=False, start=self._last.get(side))
+            self._last[side] = q
+            self.d.qpos[self._adr[side]] = q
         mujoco.mj_forward(self.m, self.d)

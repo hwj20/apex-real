@@ -31,7 +31,7 @@ PIPE = {  # name -> PGLPA(...) arguments
 }
 # reactive_ttc20 / reactive_ttc25: the same rule with a threshold of 2.0 / 2.5 s (its sensitivity to the one number)
 OTHER = ("llm_state", "vlm_direct", "vlm_direct2", "reactive_ttc", "reactive_ttc20", "reactive_ttc25",
-         "reactive_ttc_base", "reactive_ttc20_base", "none")
+         "reactive_ttc_base", "reactive_ttc20_base", "vla_openvla", "none")
 NAMES = tuple(PIPE) + OTHER
 
 
@@ -42,11 +42,15 @@ class Method:
         self.name, self.robot, self.pipe = name, None, None
         self.stage1_s = skills.STAGE1_S          # the planner's estimate of its own time, kept from trial to trial
         self.llm_s = skills.LLM_S
-        self.needs_images = name.startswith("vlm")
+        self.needs_images = name.startswith("vlm") or name.startswith("vla")
+        self.streaming = name.startswith("vla")  # acts at every tick (api.run_trial); shown the robot's own arm
+        self.vla = None
 
     def begin(self, robot: skills.RobotPose) -> "Method":
         """A new trial with the robot standing at `robot`."""
         self.robot = robot
+        if self.name.startswith("vla"):
+            self.vla = baselines.VLAHand(robot)
         if self.name in PIPE:
             self.pipe = pipeline.PGLPA(robot, **PIPE[self.name])
             self.pipe.stage1_s, self.pipe.llm_s = self.stage1_s, self.llm_s
@@ -78,6 +82,8 @@ class Method:
                                          base=n.endswith("_base"))
         if n == "llm_state":
             return baselines.llm_state(obs.belief, self.robot)
+        if n.startswith("vla"):
+            return self.vla.step(obs.image())
         if n.startswith("vlm"):
             prev = None
             if n == "vlm_direct2":

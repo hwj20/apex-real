@@ -75,7 +75,7 @@ def run_trial(be, method, scenario: str, until: float, on_step=None) -> dict:
         obs = be.observe()
         if obs is None:
             continue
-        if acted is not None:                          # under way: look again, and call the hand back if the
+        if acted is not None and not getattr(method, "streaming", False):   # under way: look again, and call the hand back if the
             if called_back is None and hasattr(be, "cancel"):        # harm it went out for is no longer coming
                 w0 = time.perf_counter()
                 still = method.recheck(obs)
@@ -97,9 +97,12 @@ def run_trial(be, method, scenario: str, until: float, on_step=None) -> dict:
                               "n_cand": len(res.screen.candidates) if res.screen is not None else None})
         if res.action is not None:
             be.act(res.action, method)
+            if acted is not None:                      # a policy that steers at every tick: one more step of it
+                acted["steps"] = acted.get("steps", 1) + 1
+                continue
             a, scr = res.action, res.screen
             acted = {"t": be.now(), "path": res.decision.path, "skill": a.skill, "arm": a.arm,
-                     "base_dy": a.params.get("base_dy", 0.0), "reason": res.decision.reason, "params": a.params,
+                     "base_dy": a.params.get("base_dy", 0.0), "reason": res.decision.reason, "params": dict(a.params),
                      "t_exec": a.t_exec, "frame_age": be.now() - obs.belief.stamp,
                      "belief": {o.id: {"p": o.p.tolist(), "v": o.twist_W[:3].tolist()} for o in obs.belief.objects}}
             if scr is not None:
