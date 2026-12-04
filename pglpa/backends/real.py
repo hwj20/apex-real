@@ -35,6 +35,10 @@ class RealBackend:
         from xlerobot_api import client
         self.r = client.XLeRobot()
         skills.BLOCK_PITCH = -35.0                         # the hand tilted down: see skills.BLOCK_PITCH (12/3)
+        # the arm's timing with that hand, measured 12/3 on three trials' joint logs: first motion 0.20-0.23 s after
+        # the command, the tip within 2 cm of its goal 1.7-2.1 s after it (0.23-0.26 m of travel); the level hand
+        # of 12/1 (skills.ARM_SPEED 0.227, ARM_START 0.107, as simulated) was 0.5-0.8 s faster
+        skills.ARM_START, skills.ARM_SPEED = 0.21, 0.15
         if perception == "gaussian":
             from ..perception.gaussian import GaussianPerception, SceneModel
             self.per = GaussianPerception(SceneModel.load(model_dir), scene_config.TABLE)
