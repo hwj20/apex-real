@@ -1,0 +1,73 @@
+"""E1 recording (plan §6): one launch per call, robot still. The Pi records raw head colour + depth at the camera's
+rate (record.py on the Pi); the ground-truth camera, if given, records here on the workstation clock; afterwards the
+Pi's recording is copied into the trial.
+
+    PYTHONPATH=~/Documents/personal/pglpa $PY scripts/e1_record.py --object "wooden block" --speed mid --rep 3 \\
+        [--seconds 8] [--gt 2]
+
+Start it, then release the object on the ramp when it says GO. -> ~/pglpa_trials/trial_<id>/ with meta.json,
+d415/ (the raw recording), gt_cam/ (frames named by workstation time). outcome.json is labelled afterwards from
+gt_cam (e1_label.py).
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pglpa import d415, gt, scene_config, timing                     # noqa: E402
+from pglpa.trial_log import Trial                         # noqa: E402
+
+API = "http://127.0.0.1:8766"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--object", required=True, help="the scene model's id (g1) or name of the launched object")
+    ap.add_argument("--speed", choices=("short", "mid", "long", "push"), required=True,
+                    help="ramp slot, or push = launched by hand (the speed is measured by the GT camera)")
+    ap.add_argument("--rep", type=int, required=True)
+    ap.add_argument("--seconds", type=float, default=8.0)
+    ap.add_argument("--gt", type=int, default=None, help="the ground-truth camera's /dev/video index")
+    ap.add_argument("--note", default="")
+    a = ap.parse_args()
+    off0, rtt0 = timing.pi_clock_offset()
+    trial = Trial(None, scenario="E1", object=a.object, speed=a.speed, rep=a.rep, backend="raw",
+                  setup=scene_config.describe(), note=a.note, clock_offset=off0, clock_offset_rtt=rtt0)
+    stop, stats = threading.Event(), {}
+    gtt = None
+    if a.gt is not None:
+        gtt = threading.Thread(target=gt.record, args=(a.gt, trial, stop, stats), daemon=True)
+        gtt.start()
+    r = requests.post(f"{API}/record/start", json={"name": trial.id, "seconds": a.seconds}, timeout=10)
+    r.raise_for_status()
+    time.sleep(1.5)                                        # the colour stream's warm-up (11/27: ~1.5 s)
+    print("GO", flush=True)
+    subprocess.run([str(Path.home() / "xlr" / "say.sh"), "go"], capture_output=True)
+    time.sleep(max(0.0, a.seconds - 1.5))
+    for _ in range(50):
+        st = requests.get(f"{API}/record", timeout=10).json()
+        if not st.get("recording"):
+            break
+        time.sleep(0.2)
+    stop.set()
+    if gtt is not None:
+        gtt.join(5)
+    off1, rtt1 = timing.pi_clock_offset()                            # again at the end: the drift over the trial
+    d415.fetch(trial.id, trial.dir / "d415")
+    trial.meta.update(record=st, **stats, clock_offset=(off0 + off1) / 2, clock_offset_start=off0,
+                      clock_offset_end=off1, clock_offset_rtt=max(rtt0, rtt1))
+    trial.write("meta.json", trial.meta)
+    trial.close()
+    print(trial.dir, st, stats)
+
+
+if __name__ == "__main__":
+    main()
