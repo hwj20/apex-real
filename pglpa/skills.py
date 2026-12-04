@@ -24,6 +24,10 @@ BARRIER_HALF = (0.10, 0.025, 0.03)
 # the hand's centre this high above the table when blocking: its underside clears the table by ~1.5 cm (12/1: at 3 cm
 # the hand came down onto the table) and it still spans a lying can's centre (3 cm up) and a ball's
 BLOCK_Z = BARRIER_HALF[2] + 0.015
+# The hand's pitch in a BLOCK (deg; 0 = level, as simulated). On the robot the backend sets it negative: with a level
+# hand the wrist and forearm come down onto the basket in front of the chassis before the fingers reach the table
+# (12/3, the user watching); tilted, the finger tips are the lowest point and the wrist stays above the table edge.
+BLOCK_PITCH = 0.0
 BARRIER_TIP = 0.03                     # m: the hand's tip this far past the target point
 REACH = 0.36                           # m: shoulder to finger tips, horizontally (UPPER+FORE+HAND 0.356 + the jaw)
 ARM_SPEED = 0.227                      # m/s, M1 12/1 (m1_block): rest -> a block point 0.26 m away settled in 1.25 s
@@ -144,7 +148,7 @@ def goals(action: Action, robot: RobotPose) -> list[dict]:
     if action.skill == "BLOCK":
         c, yaw, u = barrier_pose(robot, action.arm, action.params["point"])
         tip = c + u * BARRIER_HALF[0]
-        return [{**dict(zip("xyz", body(tip))), "pitch": 0.0, "at": 0.0}]
+        return [{**dict(zip("xyz", body(tip))), "pitch": BLOCK_PITCH, "at": 0.0}]
     if action.skill == "PUSH":
         c = np.asarray(action.params["contact"], float)
         u = np.asarray(action.params["direction"], float); u = u / np.linalg.norm(u)

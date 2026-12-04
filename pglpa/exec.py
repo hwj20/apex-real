@@ -62,7 +62,10 @@ class Executor:
         body = {k: float(g[k]) for k in ("x", "y", "z", "pitch")}
         rec = {"t": now(), "cmd": "pose", "side": side, **body}
         try:
-            out = self.r._call("POST", f"/arm/{side}/pose", {**body, "frame": "body", "wait": False,
+            from xlerobot_api import kin                  # the arm's own frame, by this side's calibration (config.MOUNT,
+            x, y, z = kin.body_to_arm(side, (body["x"], body["y"], body["z"]))   # 12/3: the Pi's copy is 10.5 cm off)
+            out = self.r._call("POST", f"/arm/{side}/pose", {"x": float(x), "y": float(y), "z": float(z),
+                                                            "pitch": body["pitch"], "frame": "arm", "wait": False,
                                                             "speed": INTERVENE_DEG_S})
             rec["goal"] = out.get("goal")
         except Exception as e:                            # noqa: BLE001 - unreachable: recorded, the run goes on

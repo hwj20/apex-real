@@ -592,6 +592,9 @@ Q_ACC = 0.3
 DECEL_WINDOW = 1.5     # s of sightings the deceleration is fitted to
 
 
+REST_DZ, REST_UP = 0.015, float(np.cos(np.radians(20)))   # a body found again rests on the table: centre height, tilt
+
+
 class GaussianPerception:
     needs_depth = True
 
@@ -686,10 +689,15 @@ class GaussianPerception:
             return
         self.search_i += 1                                       # the table-wide search: one lost object per frame
         idle = [idle[self.search_i % len(idle)]]
-        for c, _ in self.dc.clusters(P[free]):                   # then: untracked clusters -> the best idle model
+        # then: untracked clusters -> the idle model, at the cluster that fits it best. A body lost on the table is
+        # resting on the table: a fit that floats above it or stands tilted is not this body, however well a
+        # piece of clutter matches its surface (12/3, real: the dark coffee can's model fitted the monitor's foot,
+        # 4 cm above where a lying can's centre is; the first cluster that passed was taken, and the track jumped
+        # between the foot and the can at 1 m/s).
+        best = None
+        for c, _ in self.dc.clusters(P[free]):
             m = np.linalg.norm(P[free][:, :2] - c[:2], axis=1) < 0.15
             Q, QC = P[free][m], C[free][m]
-            best = None
             for k in idle:
                 o = self.model.objects[k]
                 for yaw in np.radians(np.arange(0, 180, 45)):
@@ -697,14 +705,15 @@ class GaussianPerception:
                     T0[:3, :3] = _rz(yaw) @ o.T_rest[:3, :3]
                     T0[:2, 3] = c[:2]
                     r = self._fit(k, Q, QC, T0, 0.01, surface=False)
-                    if r is not None and r[1] < ACCEPT and coverage(self.reg[k], r[0], Q, cam) >= COVER_MIN and \
-                            (best is None or r[1] < best[2]):
+                    if r is None or r[1] >= ACCEPT or coverage(self.reg[k], r[0], Q, cam) < COVER_MIN:
+                        continue
+                    up = (r[0][:3, :3] @ o.T_rest[:3, :3].T)[2, 2]              # its rest pose's up axis, now
+                    if abs(r[0][2, 3] - o.T_rest[2, 3]) > REST_DZ or up < REST_UP:
+                        continue
+                    if best is None or r[1] < best[2]:
                         best = (k, *r)
-            if best is not None:
-                self._accept(*best, t)
-                idle.remove(best[0])
-                if not idle:
-                    return
+        if best is not None:
+            self._accept(*best, t)
 
     def belief(self, t: float) -> SceneBelief:
         objs = []

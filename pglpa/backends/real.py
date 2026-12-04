@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "xlr"))
 
-from .. import api, exec as X, graph, gt, scene_config, stage1      # noqa: E402
+from .. import api, exec as X, graph, gt, scene_config, skills, stage1      # noqa: E402
 from ..sim import rollout                                            # noqa: E402
 from ..timing import now, pi_to_ws, sync_pi                          # noqa: E402
 from ..trial_log import Trial                                        # noqa: E402
@@ -34,6 +34,7 @@ class RealBackend:
                  gt_cam: int | None = 0, seconds: float = 10.0, locate_s: float = 8.0, **meta):
         from xlerobot_api import client
         self.r = client.XLeRobot()
+        skills.BLOCK_PITCH = -35.0                         # the hand tilted down: see skills.BLOCK_PITCH (12/3)
         if perception == "gaussian":
             from ..perception.gaussian import GaussianPerception, SceneModel
             self.per = GaussianPerception(SceneModel.load(model_dir), scene_config.TABLE)
