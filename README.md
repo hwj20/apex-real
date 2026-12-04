@@ -26,6 +26,10 @@ In simulation every scenario gave the same outcome in 6 of 6 runs, including the
 
 Camera (colour finds the duck, Qwen3-VL the knife) → graph network flags the risky pair → physics model forecasts the next 4 s → try every reachable block point, keep the best 5 → Qwen3-VL picks one → check it truly blocks on the arm's real path, else take the next point → move in and hold while the threat lasts → lift 2.5 s after it ends.
 
+## Code
+
+`pglpa/` holds the code of the follow-up system on the XLeRobot mobile manipulator: 3D Gaussian perception, an interaction-graph trigger, physics rollouts in MuJoCo, and a language model that selects the intervention. See `pglpa/README.md`.
+
 ## Paper
 
 The real-robot work extends APEX:
