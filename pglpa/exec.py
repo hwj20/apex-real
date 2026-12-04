@@ -100,6 +100,20 @@ class Executor:
             time.sleep(self.dt)
         if aborted:
             self.log({"t": now(), "cmd": "abort", "why": aborted})
+            # called back in mid-motion: first stand still. A return goal sent to an arm that is still coasting outward
+            # is read by the server's watchdog as a joint going the wrong way, and it freezes the arm half-way out
+            # (12/3, real: called back 0.3 s after the command). A goal equal to the present position is not watched.
+            read = lambda: {k: v for k, v in self.r.state()["groups"][f"{side}_arm"].items() if k != "gripper"}  # noqa: E731
+            prev = read()
+            self.r._call("POST", f"/arm/{side}/joints", {"joints": prev, "wait": False})
+            t1 = now()
+            while now() - t1 < 1.5:
+                time.sleep(0.1)
+                cur = read()
+                if max(abs(cur[k] - prev[k]) for k in cur) < 0.4:
+                    break
+                prev = cur
+            self.log({"t": now(), "cmd": "stood still"})
         self.r._call("POST", f"/arm/{side}/joints", {"joints": q0, "wait": True, "speed": 30.0})
         self.log({"t": now(), "cmd": "return", "joints": q0})
         if dy:                                            # and back to where the trial started
