@@ -9,6 +9,8 @@ from __future__ import annotations
 import time
 from contextlib import contextmanager
 
+from . import site
+
 
 def now() -> float:
     """The workstation clock (wall time, s). The Pi stamps camera frames on its own clock: convert them with
@@ -16,7 +18,7 @@ def now() -> float:
     return time.time()
 
 
-PI_SSH = ["-o", "HostKeyAlias=xlerobot.local", "-o", "ConnectTimeout=5", "wanjing@192.168.50.210"]
+PI_SSH = ["-o", "HostKeyAlias=" + site.get("pi_host_alias"), "-o", "ConnectTimeout=5", site.get("pi")]
 _pi_offset: float | None = None
 
 

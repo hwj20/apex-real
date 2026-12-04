@@ -15,10 +15,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import site
+
 sys.path.insert(0, str(Path.home() / "xlr"))
 
-PI = "wanjing@192.168.50.210"
-SSH = ["-o", "BatchMode=yes", "-o", "HostKeyAlias=xlerobot.local"]
+PI = site.get("pi")
+SSH = ["-o", "BatchMode=yes", "-o", "HostKeyAlias=" + site.get("pi_host_alias")]
 
 
 class Recording:

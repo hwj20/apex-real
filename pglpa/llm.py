@@ -18,6 +18,7 @@ from pathlib import Path
 
 import requests
 
+from . import site
 from .types import Decision, OutcomeDescriptor, Predicate, PREDICATES, SceneBelief
 
 URL = os.environ.get("PGLPA_LLM_URL", "http://127.0.0.1:8000/v1")
@@ -36,7 +37,7 @@ def _api_key() -> str:
     global _key
     if _key is None:
         _key = os.environ.get("PGLPA_LLM_KEY") or subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "wanjinghuang@styx.cs.ucsb.edu", "cat ~/.config/vlm_serve/api_key"],
+            ["ssh", "-o", "BatchMode=yes", site.get("llm_key_ssh"), "cat " + site.get("llm_key_path")],
             capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL).stdout.strip()
     return _key
 
